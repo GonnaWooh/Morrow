@@ -202,6 +202,7 @@ function defaultLocale(): SupportedLocale {
     const lang = navigator.language?.toLowerCase() ?? '';
     if (lang.startsWith('es')) return 'es';
     if (lang.startsWith('pt')) return 'pt';
+    if (lang.startsWith('ko')) return 'ko';
   }
   return 'en';
 }
@@ -343,7 +344,7 @@ function read(): Preferences {
     if (!raw) return defaults;
     const parsed = JSON.parse(raw) as Partial<Preferences>;
     return {
-      locale: ['en', 'es', 'pt'].includes(parsed.locale as SupportedLocale)
+      locale: ['en', 'es', 'pt', 'ko'].includes(parsed.locale as SupportedLocale)
         ? (parsed.locale as SupportedLocale)
         : defaults.locale,
       theme: ['system', 'light', 'dark'].includes(parsed.theme as string) ? parsed.theme! : defaults.theme,

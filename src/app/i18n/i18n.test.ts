@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { en } from './locales/en';
 import { es } from './locales/es';
 import { pt } from './locales/pt';
+import { ko } from './locales/ko';
 import { t } from './index';
 
 function collectKeys(obj: Record<string, unknown>, prefix = ''): string[] {
@@ -18,12 +19,14 @@ function collectKeys(obj: Record<string, unknown>, prefix = ''): string[] {
 }
 
 describe('i18n locales', () => {
-  it('has matching keys between en, es and pt dictionaries', () => {
+  it('has matching keys between en, es, pt and ko dictionaries', () => {
     const enKeys = collectKeys(en).sort();
     const esKeys = collectKeys(es).sort();
     const ptKeys = collectKeys(pt).sort();
+    const koKeys = collectKeys(ko).sort();
     expect(esKeys).toEqual(enKeys);
     expect(ptKeys).toEqual(enKeys);
+    expect(koKeys).toEqual(enKeys);
   });
 
   it('interpolates parameters correctly', () => {
@@ -35,6 +38,9 @@ describe('i18n locales', () => {
 
     const resultPt = t('home.dayStreak', { count: 7 }, 'pt');
     expect(resultPt).toBe('Sequência de 7 dias');
+
+    const resultKo = t('home.dayStreak', { count: 7 }, 'ko');
+    expect(resultKo).toBe('7일 연속');
   });
 
   it('translates common keys into spanish', () => {
@@ -50,5 +56,13 @@ describe('i18n locales', () => {
     expect(t('sidebar.today', undefined, 'pt')).toBe('Hoje');
     expect(t('settings.title', undefined, 'pt')).toBe('Configurações');
     expect(t('settings.sections.appearance', undefined, 'pt')).toBe('Aparência');
+  });
+
+  it('translates common keys into korean', () => {
+    expect(t('common.cancel', undefined, 'ko')).toBe('취소');
+    expect(t('common.save', undefined, 'ko')).toBe('저장');
+    expect(t('sidebar.today', undefined, 'ko')).toBe('오늘');
+    expect(t('settings.title', undefined, 'ko')).toBe('설정');
+    expect(t('settings.sections.appearance', undefined, 'ko')).toBe('화면 모양');
   });
 });
