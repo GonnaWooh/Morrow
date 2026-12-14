@@ -3,6 +3,7 @@ import { en } from './locales/en';
 import { es } from './locales/es';
 import { pt } from './locales/pt';
 import { ru } from './locales/ru';
+import { ko } from './locales/ko';
 import type { SupportedLocale, TranslationKey, TranslationParams, TranslationSchema } from './types';
 
 export * from './types';
@@ -12,6 +13,7 @@ const dictionaries: Record<SupportedLocale, TranslationSchema> = {
   es,
   pt,
   ru,
+  ko,
 };
 
 function resolvePath(obj: unknown, path: string): string | undefined {
