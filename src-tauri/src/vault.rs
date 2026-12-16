@@ -1187,7 +1187,7 @@ pub fn file_path(relative: &str) -> Option<PathBuf> {
 
 // windows reports a folder modification alongside the actual file change.
 // a move, creation or lone folder notification still needs a full walk.
-fn changed_paths(events: impl IntoIterator<Item = notify::Event>) -> Vec<PathBuf> {
+fn changed_paths(root: &Path, events: impl IntoIterator<Item = notify::Event>) -> Vec<PathBuf> {
     use notify::{event::ModifyKind, EventKind};
     let mut paths = BTreeMap::new();
     for event in events {
@@ -1200,6 +1200,11 @@ fn changed_paths(events: impl IntoIterator<Item = notify::Event>) -> Vec<PathBuf
             *flag |= walk;
         }
     }
+    // an ignored child must not hide the only notification for a visible folder
+    paths.retain(|path, _| {
+        let relative = to_relative(root, path);
+        !relative.is_empty() && !relative.contains(TEMP_MARK) && !is_hidden(&relative)
+    });
     let mut paths = paths.into_iter().peekable();
     let mut result = Vec::new();
     while let Some((path, walk)) = paths.next() {
@@ -1213,6 +1218,31 @@ fn changed_paths(events: impl IntoIterator<Item = notify::Event>) -> Vec<PathBuf
         result.push(path);
     }
     result
+}
+
+fn event_batch(
+    first: notify::Event,
+    receive: &mpsc::Receiver<notify::Event>,
+    deadline: Instant,
+) -> impl Iterator<Item = notify::Event> + '_ {
+    use notify::{
+        event::{ModifyKind, RenameMode},
+        EventKind,
+    };
+    let quiet = Duration::from_millis(150);
+    std::iter::successors(Some(first), move |last| {
+        // windows sends the old and new names separately, allow one quiet period at the boundary
+        let end = if matches!(
+            last.kind,
+            EventKind::Modify(ModifyKind::Name(RenameMode::From))
+        ) {
+            deadline + quiet
+        } else {
+            deadline
+        };
+        let left = end.checked_duration_since(Instant::now())?;
+        receive.recv_timeout(left.min(quiet)).ok()
+    })
 }
 
 // changes are gathered for a moment, then each path is looked at once
@@ -1234,18 +1264,10 @@ fn start_watching(
         // the channel closes when the watcher is dropped, which ends this thread
         let Ok(first) = receive.recv() else { return };
         let deadline = Instant::now() + Duration::from_millis(750);
-        let pending = std::iter::once(first).chain(std::iter::from_fn(|| {
-            let left = deadline.checked_duration_since(Instant::now())?;
-            receive
-                .recv_timeout(left.min(Duration::from_millis(150)))
-                .ok()
-        }));
+        let pending = event_batch(first, &receive, deadline);
         let mut changes = Vec::new();
-        for absolute in changed_paths(pending) {
+        for absolute in changed_paths(&root, pending) {
             let relative = to_relative(&root, &absolute);
-            if relative.is_empty() || relative.contains(TEMP_MARK) || is_hidden(&relative) {
-                continue;
-            }
             describe(&root, &absolute, &relative, &mut changes, 0);
         }
         if !changes.is_empty() {
@@ -1313,16 +1335,17 @@ mod tests {
     #[test]
     fn coalesces_folder_noise_but_keeps_moves_and_folder_only_events() {
         use notify::{event::ModifyKind, Event, EventKind};
-        let folder = PathBuf::from("notes");
+        let root = Path::new("vault");
+        let folder = root.join("notes");
         let file = folder.join("a.md");
         let modified =
             |p: &PathBuf| Event::new(EventKind::Modify(ModifyKind::Any)).add_path(p.clone());
         assert_eq!(
-            changed_paths([modified(&folder)]),
+            changed_paths(root, [modified(&folder)]),
             std::slice::from_ref(&folder)
         );
         assert_eq!(
-            changed_paths([modified(&file), modified(&folder), modified(&file)]),
+            changed_paths(root, [modified(&file), modified(&folder), modified(&file)]),
             std::slice::from_ref(&file)
         );
         let moved = Event::new(EventKind::Modify(ModifyKind::Name(
@@ -1330,9 +1353,42 @@ mod tests {
         )))
         .add_path(folder.clone());
         assert_eq!(
-            changed_paths([moved, modified(&folder), modified(&file)]),
+            changed_paths(root, [moved, modified(&folder), modified(&file)]),
             [folder, file]
         );
+    }
+
+    #[test]
+    fn an_ignored_child_keeps_the_parent_notification() {
+        use notify::{event::ModifyKind, Event, EventKind};
+        let root = Path::new("vault");
+        let folder = root.join("notes");
+        let modified = |path| Event::new(EventKind::Modify(ModifyKind::Any)).add_path(path);
+        for name in [".hidden", "a.md.morrow-tmp-1", ".config/child.md"] {
+            let events = [modified(folder.clone()), modified(folder.join(name))];
+            assert_eq!(changed_paths(root, events), std::slice::from_ref(&folder));
+        }
+    }
+
+    #[test]
+    fn a_rename_straddling_the_deadline_keeps_both_names_in_one_batch() {
+        use notify::{
+            event::{ModifyKind, RenameMode},
+            Event, EventKind,
+        };
+        let (send, receive) = mpsc::channel();
+        let rename = |mode| Event::new(EventKind::Modify(ModifyKind::Name(mode)));
+        let from = rename(RenameMode::From).add_path("before.md".into());
+        let to = rename(RenameMode::To).add_path("after.md".into());
+        send.send(to.clone()).unwrap();
+        send.send(Event::new(EventKind::Any)).unwrap();
+        let batch = event_batch(
+            from.clone(),
+            &receive,
+            Instant::now() - Duration::from_millis(1),
+        );
+        assert_eq!(batch.collect::<Vec<_>>(), [from, to]);
+        assert!(receive.try_recv().is_ok());
     }
 
     #[test]
