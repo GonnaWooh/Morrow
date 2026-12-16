@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { canvasFromDoc } from '../core/canvas';
 import type { Command } from '../core/commands';
 import type { DocNode, PageId } from '../core/model';
@@ -185,6 +185,31 @@ describe('opening a folder of markdown files', () => {
     expect(vault.text('Untitled/Child.md')).toBe('');
     await session.close();
   });
+});
+
+it('writes edits immediately but flushes activity together, including on close', async () => {
+  vi.useFakeTimers();
+  try {
+    const vault = new MemoryVault({ 'Note.md': 'before' });
+    const session = await open(vault);
+    await session.markInitialized();
+    const id = idOf(session, 'Note');
+    const recent = () => vault.text('.morrow/recent.json');
+    const initial = recent();
+    for (const text of ['one', 'two']) {
+      session.execute({ type: 'page.setDoc', id, doc: doc(text), now: Date.now() });
+      await vi.advanceTimersByTimeAsync(10);
+      expect(vault.text('Note.md')).toContain(text);
+      expect(recent()).toBe(initial);
+    }
+    expect(await session.flush()).toBe(true);
+    expect(Object.values(JSON.parse(recent()!).activity)).toEqual([2]);
+    session.execute({ type: 'page.setDoc', id, doc: doc('third'), now: Date.now() });
+    await vi.advanceTimersByTimeAsync(21_000);
+    expect(Object.values(JSON.parse(recent()!).activity)).toEqual([3]);
+  } finally {
+    vi.useRealTimers();
+  }
 });
 
 describe('edits made outside morrow', () => {

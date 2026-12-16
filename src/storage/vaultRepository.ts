@@ -190,7 +190,6 @@ export class VaultRepository implements WorkspaceRepository {
   async write(batch: WriteBatch): Promise<void> {
     const state = batch.state ?? this.lastState;
     if (!state) throw new Error('Nothing to write yet.');
-    this.lastState = state;
     const docChanged = new Set(batch.docs.map((record) => record.id));
     const metaChanged = new Set(batch.pages.map((page) => page.id));
     const removed = new Set(batch.removed.filter((id) => !state.pages[id]));
@@ -200,8 +199,29 @@ export class VaultRepository implements WorkspaceRepository {
       if (this.folderOnly.has(id) && this.wantsFile(state, id)) this.folderOnly.delete(id);
     }
 
-    const previous = new Map([...this.layout].filter(([id]) => !removed.has(id)));
-    const next = placePages(state, previous, this.folderOnly, this.reserved);
+    // editing a note changes updatedAt but neither its placement nor its registry entry
+    const contentOnly =
+      docChanged.size > 0 &&
+      !removed.size &&
+      !this.registryDirty &&
+      this.registryText !== null &&
+      [...docChanged, ...metaChanged].every((id) => {
+        const before = this.lastState?.pages[id];
+        const page = state.pages[id];
+        return (
+          before &&
+          page &&
+          this.layout.get(id)?.file &&
+          this.texts.has(id) &&
+          (Object.keys(page) as (keyof PageMeta)[]).every(
+            (key) => key === 'updatedAt' || before[key] === page[key],
+          )
+        );
+      });
+    const previous = removed.size
+      ? new Map([...this.layout].filter(([id]) => !removed.has(id)))
+      : this.layout;
+    const next = contentOnly ? previous : placePages(state, previous, this.folderOnly, this.reserved);
     const ops: VaultOp[] = [];
 
     for (const id of removed) {
@@ -214,7 +234,7 @@ export class VaultRepository implements WorkspaceRepository {
         this.history.delete(id);
       }
     }
-    ops.push(...planMoves(previous, next));
+    if (!contentOnly) ops.push(...planMoves(previous, next));
     // a folder renamed with its page takes the pictures and files inside with it, such as a folder of
     // attachments beside its notes. links to them are written to where they will be after this save
     let planned = this.fileMoves;
@@ -223,22 +243,25 @@ export class VaultRepository implements WorkspaceRepository {
     const fileWas = (fileId: string) => movedPath(this.fileMoves, fileId);
     const fileAt = (fileId: string) => movedPath(planned, fileId);
 
-    const oldTargets = linkTargets(previous);
     const newTargets = linkTargets(next);
     const retargeted = new Set<PageId>();
-    for (const [id, target] of newTargets)
-      if (oldTargets.has(id) && oldTargets.get(id) !== target) retargeted.add(id);
     const movedPages = new Set<PageId>();
-    for (const [id, placement] of next) {
-      const before = previous.get(id);
-      if (before && (before.file !== placement.file || before.folder !== placement.folder))
-        movedPages.add(id);
-    }
-
     const candidates = new Set<PageId>([...docChanged, ...metaChanged]);
-    for (const [id, placement] of next)
-      if (!previous.has(id) || movedPages.has(id) || (placement.file && !this.texts.has(id)))
-        candidates.add(id);
+    if (!contentOnly) {
+      const oldTargets = linkTargets(previous);
+      for (const [id, target] of newTargets)
+        if (oldTargets.has(id) && oldTargets.get(id) !== target) retargeted.add(id);
+
+      for (const [id, placement] of next) {
+        const before = previous.get(id);
+        if (before && (before.file !== placement.file || before.folder !== placement.folder))
+          movedPages.add(id);
+      }
+
+      for (const [id, placement] of next)
+        if (!previous.has(id) || movedPages.has(id) || (placement.file && !this.texts.has(id)))
+          candidates.add(id);
+    }
     if (retargeted.size > 0 || movedPages.size > 0) {
       for (const [id, doc] of Object.entries(state.docs)) {
         if (linksTo(doc, retargeted) || (state.pages[id]?.kind === 'canvas' && linksTo(doc, movedPages)))
@@ -246,7 +269,7 @@ export class VaultRepository implements WorkspaceRepository {
       }
     }
     for (const id of metaChanged) {
-      if (state.pages[id]?.kind === 'database')
+      if (!contentOnly && state.pages[id]?.kind === 'database')
         for (const child of childrenOf(state.pages, id, true)) candidates.add(child.id);
     }
     // pages anywhere that show a file which moves in this save are written again with its new place
@@ -326,22 +349,26 @@ export class VaultRepository implements WorkspaceRepository {
       const day = localDay(new Date());
       this.days.set(day, (this.days.get(day) ?? 0) + edited);
     }
-    const registry = this.registryFor(state, next);
-    if (registry.workspace !== this.registryText)
-      ops.push({ op: 'write', path: REGISTRY_PATH, text: registry.workspace });
-    if (registry.recent !== this.recentText)
-      ops.push({ op: 'write', path: RECENT_PATH, text: registry.recent });
+    const workspace = contentOnly ? this.registryText! : this.registryFor(state, next);
+    if (workspace !== this.registryText) ops.push({ op: 'write', path: REGISTRY_PATH, text: workspace });
+    const defer = contentOnly && batch.deferActivity;
+    if (defer) defer();
+    const recent = defer ? this.recentText : this.recentFor(state, next);
+    if (recent !== null && recent !== this.recentText)
+      ops.push({ op: 'write', path: RECENT_PATH, text: recent });
     // the shell only removes empty folders, a folder page keeps its folder because the folder is the page
-    const folderPages = new Set(
-      [...next.values()].filter((p) => p.file === null).map((p) => p.folder.toLowerCase()),
-    );
-    for (const folder of [...emptied].sort((a, b) => b.length - a.length)) {
-      if (!folderPages.has(folder.toLowerCase())) ops.push({ op: 'rmdir', path: folder });
+    if (emptied.size) {
+      const folderPages = new Set(
+        [...next.values()].filter((p) => p.file === null).map((p) => p.folder.toLowerCase()),
+      );
+      for (const folder of [...emptied].sort((a, b) => b.length - a.length)) {
+        if (!folderPages.has(folder.toLowerCase())) ops.push({ op: 'rmdir', path: folder });
+      }
     }
-
     await this.run(ops, next);
-    this.registryText = registry.workspace;
-    this.recentText = registry.recent;
+    this.lastState = state;
+    this.registryText = workspace;
+    this.recentText = recent;
     this.registryDirty = false;
   }
 
@@ -530,12 +557,8 @@ export class VaultRepository implements WorkspaceRepository {
     }
   }
 
-  private registryFor(
-    state: WorkspaceState,
-    layout: Map<PageId, Placement>,
-  ): { workspace: string; recent: string } {
+  private registryFor(state: WorkspaceState, layout: Map<PageId, Placement>): string {
     const pages: Record<string, RegistryEntry> = {};
-    const opened: Array<[PageId, number]> = [];
     for (const [id, placement] of [...layout].sort(([, a], [, b]) =>
       (a.file ?? a.folder).localeCompare(b.file ?? b.folder),
     )) {
@@ -551,16 +574,21 @@ export class VaultRepository implements WorkspaceRepository {
       }
       if (page.icon && (page.kind === 'canvas' || placement.file === null)) entry.icon = page.icon;
       pages[placement.file ?? placement.folder] = entry;
-      if (page.lastOpenedAt !== null) opened.push([id, page.lastOpenedAt]);
+    }
+    return `${JSON.stringify({ version: 1, pages }, null, 1)}\n`;
+  }
+
+  private recentFor(state: WorkspaceState, layout: Map<PageId, Placement>): string {
+    const opened: Array<[PageId, number]> = [];
+    for (const id of layout.keys()) {
+      const time = state.pages[id]?.lastOpenedAt;
+      if (time != null) opened.push([id, time]);
     }
     opened.sort((a, b) => b[1] - a[1]);
     const activity = Object.fromEntries(
       [...this.days].sort(([a], [b]) => b.localeCompare(a)).slice(0, MAX_ACTIVITY_DAYS),
     );
-    return {
-      workspace: `${JSON.stringify({ version: 1, pages }, null, 1)}\n`,
-      recent: `${JSON.stringify({ version: 1, opened: Object.fromEntries(opened.slice(0, MAX_RECENT)), activity })}\n`,
-    };
+    return `${JSON.stringify({ version: 1, opened: Object.fromEntries(opened.slice(0, MAX_RECENT)), activity })}\n`;
   }
 
   async readMeta(name: string): Promise<string | null> {

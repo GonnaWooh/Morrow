@@ -28,6 +28,7 @@ export class SaveQueue {
   private readonly dirtyPages = new Set<PageId>();
   private readonly dirtyDocs = new Set<PageId>();
   private readonly removed = new Set<PageId>();
+  private activityDue: number | null = null;
   private timer: ReturnType<typeof setTimeout> | null = null;
   private inFlight: Promise<void> | null = null;
   private listeners = new Set<() => void>();
@@ -71,7 +72,11 @@ export class SaveQueue {
   }
 
   hasPending(): boolean {
-    return this.dirtyPages.size + this.dirtyDocs.size + this.removed.size > 0 || this.inFlight !== null;
+    return (
+      this.activityDue !== null ||
+      this.dirtyPages.size + this.dirtyDocs.size + this.removed.size > 0 ||
+      this.inFlight !== null
+    );
   }
 
   // a quiet change, like a page being opened, is written with the next real save or after a while, and the
@@ -102,11 +107,11 @@ export class SaveQueue {
   }
 
   // writes everything outstanding now, resolves true when nothing is left unsaved
-  async flush(): Promise<boolean> {
+  async flush(automatic = false): Promise<boolean> {
     this.clearTimer();
     while (this.inFlight) await this.inFlight;
-    if (this.dirtyPages.size + this.dirtyDocs.size + this.removed.size > 0) {
-      this.inFlight = this.writeOnce();
+    if (this.hasPending()) {
+      this.inFlight = this.writeOnce(automatic);
       await this.inFlight;
     }
     return !this.hasPending();
@@ -117,7 +122,7 @@ export class SaveQueue {
     this.listeners.clear();
   }
 
-  private async writeOnce(): Promise<void> {
+  private async writeOnce(automatic: boolean): Promise<void> {
     const pages = [...this.dirtyPages];
     const docs = [...this.dirtyDocs];
     const removed = [...this.removed];
@@ -146,7 +151,13 @@ export class SaveQueue {
         batch.docs.map((record) => record.id),
         state,
       );
+      let deferred = false;
+      if (automatic && docs.length && (this.activityDue === null || this.now() < this.activityDue))
+        batch.deferActivity = () => {
+          deferred = true;
+        };
       await this.writer.write(batch);
+      this.activityDue = deferred ? (this.activityDue ?? this.now() + this.quietDelayMs) : null;
       if (batch.snapshots?.length) this.options.onSnapshotsWritten?.(batch.snapshots);
       this.writing.clear();
       this.inFlight = null;
@@ -159,6 +170,7 @@ export class SaveQueue {
           failures: 0,
         });
       if (more) this.schedule(this.delayMs);
+      else if (this.activityDue !== null) this.schedule(Math.max(0, this.activityDue - this.now()));
     } catch (error) {
       // put the ids back so the next attempt writes the latest version of each record
       for (const id of pages) if (!this.removed.has(id)) this.dirtyPages.add(id);
@@ -184,7 +196,7 @@ export class SaveQueue {
     this.clearTimer();
     this.timer = setTimeout(() => {
       this.timer = null;
-      void this.flush();
+      void this.flush(true);
     }, delay);
   }
 
