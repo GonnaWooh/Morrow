@@ -14,6 +14,13 @@ import type { SaveQueueOptions, SaveStatus } from './saveQueue';
 // the single place where commands run, state lives and changes are queued for disk
 export class WorkspaceSession {
   private state: WorkspaceState;
+  // opening a page changes recent activity but should not rotate out a backup
+  private backupRevision = 0;
+
+  get revisionForBackup(): number {
+    return this.backupRevision;
+  }
+
   private readonly listeners = new Set<() => void>();
   private readonly lastSnapshot = new Map<PageId, number>();
   // what each page held when it was last kept as a version, or when it was opened. a page saved with
@@ -183,6 +190,7 @@ export class WorkspaceSession {
     for (const id of patch.readable) if (acceptedSet.has(id)) this.unreadable.delete(id);
     if (accepted.length > 0) {
       this.state = { pages, docs };
+      this.backupRevision++;
       for (const listener of this.listeners) listener();
     }
     for (const listener of this.externalListeners) listener(patch, accepted);
@@ -235,6 +243,7 @@ export class WorkspaceSession {
     const { state, changes } = result.value;
     if (state === this.state) return ok(state);
     this.state = state;
+    if (command.type !== 'page.markOpened') this.backupRevision++;
     this.queue.enqueue(changes, command.type === 'page.markOpened');
     for (const listener of this.listeners) listener();
     return ok(state);
@@ -252,6 +261,8 @@ export class WorkspaceSession {
       for (const id of result.value.changes.docs) all.docs.add(id);
       for (const id of result.value.changes.removed) all.removed.add(id);
     }
+    if (draft !== this.state && commands.some((command) => command.type !== 'page.markOpened'))
+      this.backupRevision++;
     this.state = draft;
     this.queue.enqueue(all);
     for (const listener of this.listeners) listener();
