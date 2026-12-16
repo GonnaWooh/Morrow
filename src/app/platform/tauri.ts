@@ -237,11 +237,7 @@ export function tauriBridge(): DesktopBridge | null {
       mark: (peerId) => invoke('sync_mark', { peerId }),
       onEvent: (listener) => subscribe('sync:event', listener),
     },
-    updates: {
-      check: () => invoke('update_check'),
-      install: () => invoke('update_install'),
-      onProgress: (listener) => subscribe<number>('update:progress', listener),
-    },
+    // upstream installers would replace the personal build
     assistant: {
       settings: () => invoke('ai_settings'),
       configure: (patch) => invoke('ai_configure', { patch }),

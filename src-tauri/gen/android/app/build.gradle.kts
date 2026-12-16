@@ -33,11 +33,12 @@ android {
     namespace = "app.morrow"
     defaultConfig {
         manifestPlaceholders["usesCleartextTraffic"] = "false"
-        applicationId = "app.morrow"
+        applicationId = "app.morrow.custom"
         minSdk = 26
         targetSdk = 37
-        versionCode = tauriProperties.getProperty("tauri.android.versionCode", "1").toInt()
-        versionName = tauriProperties.getProperty("tauri.android.versionName", "1.0")
+        val customBuild = 1
+        versionCode = tauriProperties.getProperty("tauri.android.versionCode", "1").toInt() * 100 + customBuild
+        versionName = tauriProperties.getProperty("tauri.android.versionName", "1.0") + "-$customBuild"
     }
     signingConfigs {
         if (storeFilePath != null && storePass != null) {
