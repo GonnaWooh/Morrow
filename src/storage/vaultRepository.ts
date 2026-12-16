@@ -23,14 +23,7 @@ import type { Result } from '../core/result';
 import { childrenOf } from '../core/tree';
 import { linkTargets, placePages } from '../core/vault/layout';
 import type { Placement } from '../core/vault/layout';
-import {
-  loadVault,
-  makeResolver,
-  MAX_PAGE_BYTES,
-  parseOptions,
-  readRegistry,
-  resolveFile,
-} from '../core/vault/load';
+import { loadVault, makeResolver, MAX_PAGE_BYTES, parseOptions, resolveFile } from '../core/vault/load';
 import type { LoadedVault, RegistryEntry, Resolver } from '../core/vault/load';
 import {
   composeFrontmatter,
@@ -184,11 +177,31 @@ export class VaultRepository implements WorkspaceRepository {
 
   async markInitialized(): Promise<void> {
     if (!this.registryDirty || !this.lastState) return;
-    await this.write({ pages: [], docs: [], removed: [], state: this.lastState });
+    await this.write({ pages: [], docs: [], removed: [] });
   }
 
   async write(batch: WriteBatch): Promise<void> {
-    const state = batch.state ?? this.lastState;
+    // Hold watcher events during asynchronous preparation as well as disk writes. Replay them only
+    // after committing this batch's registry, so a later rename invalidates the cached paths.
+    this.saving++;
+    try {
+      await this.writeBatch(batch);
+    } catch (error) {
+      // A move may already have reached disk before a later operation failed.
+      this.registryDirty = true;
+      throw error;
+    } finally {
+      this.saving--;
+      if (this.saving === 0 && this.held.length > 0) {
+        const held = this.held;
+        this.held = [];
+        this.onChanges(held);
+      }
+    }
+  }
+
+  private async writeBatch(batch: WriteBatch): Promise<void> {
+    const state = batch.state ?? this.currentState() ?? this.lastState;
     if (!state) throw new Error('Nothing to write yet.');
     const docChanged = new Set(batch.docs.map((record) => record.id));
     const metaChanged = new Set(batch.pages.map((page) => page.id));
@@ -344,16 +357,12 @@ export class VaultRepository implements WorkspaceRepository {
       if (op) ops.push(op);
     }
 
-    const edited = batch.docs.length;
-    if (edited > 0) {
-      const day = localDay(new Date());
-      this.days.set(day, (this.days.get(day) ?? 0) + edited);
-    }
+    const day = localDay(new Date());
+    const count = (this.days.get(day) ?? 0) + batch.docs.length;
     const workspace = contentOnly ? this.registryText! : this.registryFor(state, next);
     if (workspace !== this.registryText) ops.push({ op: 'write', path: REGISTRY_PATH, text: workspace });
     const defer = contentOnly && batch.deferActivity;
-    if (defer) defer();
-    const recent = defer ? this.recentText : this.recentFor(state, next);
+    const recent = defer ? this.recentText : this.recentFor(state, next, day, count);
     if (recent !== null && recent !== this.recentText)
       ops.push({ op: 'write', path: RECENT_PATH, text: recent });
     // the shell only removes empty folders, a folder page keeps its folder because the folder is the page
@@ -365,7 +374,10 @@ export class VaultRepository implements WorkspaceRepository {
         if (!folderPages.has(folder.toLowerCase())) ops.push({ op: 'rmdir', path: folder });
       }
     }
-    await this.run(ops, next);
+    await this.runOps(ops, next, state);
+    // A failed autosave will be retried. Count the edit only once the write succeeds.
+    if (batch.docs.length) this.days.set(day, count);
+    if (defer) defer();
     this.lastState = state;
     this.registryText = workspace;
     this.recentText = recent;
@@ -466,23 +478,9 @@ export class VaultRepository implements WorkspaceRepository {
   }
 
   // carries out the operations and keeps track of what reached the disk, even when something fails halfway
-  private async run(ops: VaultOp[], next: Map<PageId, Placement>): Promise<void> {
+  private async runOps(ops: VaultOp[], next: Map<PageId, Placement>, state: WorkspaceState): Promise<void> {
     const started = Date.now();
     for (const op of ops) if (op.op === 'write') this.wroteAt.set(op.path.toLowerCase(), started);
-    this.saving++;
-    try {
-      await this.runOps(ops, next);
-    } finally {
-      this.saving--;
-      if (this.saving === 0 && this.held.length > 0) {
-        const held = this.held;
-        this.held = [];
-        this.onChanges(held);
-      }
-    }
-  }
-
-  private async runOps(ops: VaultOp[], next: Map<PageId, Placement>): Promise<void> {
     let pending = ops;
     const layout = new Map(this.layout);
     for (let attempt = 0; attempt < 3; attempt++) {
@@ -505,7 +503,7 @@ export class VaultRepository implements WorkspaceRepository {
       const op = pending[failedAt]!;
       if (!failed.ok && failed.code === 'conflict' && op.op === 'write' && op.id) {
         // the file changed on disk in the meantime, that version is kept in page history before it is replaced
-        if (failed.current !== null) await this.keepDiskVersion(op.id, failed.current);
+        if (failed.current !== null) await this.keepDiskVersion(op.id, failed.current, state.pages[op.id]);
         pending = [{ ...op, expect: failed.current }, ...pending.slice(failedAt + 1)];
         continue;
       }
@@ -578,15 +576,22 @@ export class VaultRepository implements WorkspaceRepository {
     return `${JSON.stringify({ version: 1, pages }, null, 1)}\n`;
   }
 
-  private recentFor(state: WorkspaceState, layout: Map<PageId, Placement>): string {
+  private recentFor(
+    state: WorkspaceState,
+    layout: Map<PageId, Placement>,
+    day: string,
+    count: number,
+  ): string {
     const opened: Array<[PageId, number]> = [];
     for (const id of layout.keys()) {
       const time = state.pages[id]?.lastOpenedAt;
       if (time != null) opened.push([id, time]);
     }
     opened.sort((a, b) => b[1] - a[1]);
+    const days = new Map(this.days);
+    if (count) days.set(day, count);
     const activity = Object.fromEntries(
-      [...this.days].sort(([a], [b]) => b.localeCompare(a)).slice(0, MAX_ACTIVITY_DAYS),
+      [...days].sort(([a], [b]) => b.localeCompare(a)).slice(0, MAX_ACTIVITY_DAYS),
     );
     return `${JSON.stringify({ version: 1, opened: Object.fromEntries(opened.slice(0, MAX_RECENT)), activity })}\n`;
   }
@@ -727,10 +732,9 @@ export class VaultRepository implements WorkspaceRepository {
     if (result && !result.ok) throw new Error(result.message);
   }
 
-  private async keepDiskVersion(pageId: PageId, text: string): Promise<void> {
-    // a version of an encrypted page is never kept as plain text
-    if (isEncryptedText(text) || this.lastState?.pages[pageId]?.encrypted) return;
-    const page = this.lastState?.pages[pageId];
+  private async keepDiskVersion(pageId: PageId, text: string, page: PageMeta | undefined): Promise<void> {
+    // The batch may be changing encryption. Never keep an encrypted page as plain text.
+    if (isEncryptedText(text) || page?.encrypted) return;
     const doc = page?.kind === 'canvas' ? safeCanvas(text) : markdownToDoc(readPageText(text).body);
     if (!doc) return;
     const snapshot: Snapshot = {
@@ -1082,8 +1086,8 @@ export class VaultRepository implements WorkspaceRepository {
           if (unreadable.has(id)) this.locked.add(id);
           if (readable.has(id)) this.locked.delete(id);
         }
-        // registry ids for new pages are written with the next save
-        if (patch.pages.some((page) => !this.registryHas(page.id))) this.registryDirty = true;
+        // Even an existing ID can now have a new registry key or no entry at all.
+        if (accepted.size) this.registryDirty = true;
       },
     };
   }
@@ -1108,15 +1112,6 @@ export class VaultRepository implements WorkspaceRepository {
         }
     }
     return found;
-  }
-
-  private registryHas(id: PageId): boolean {
-    if (!this.registryText) return false;
-    try {
-      return [...readRegistry(JSON.parse(this.registryText)).values()].some((entry) => entry.id === id);
-    } catch {
-      return false;
-    }
   }
 
   private readFile(
