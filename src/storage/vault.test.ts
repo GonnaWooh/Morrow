@@ -420,6 +420,36 @@ describe('edits made outside morrow', () => {
     const history = await session.listSnapshots(garden);
     expect(history.some((snapshot) => JSON.stringify(snapshot.doc).includes('Theirs'))).toBe(true);
     await session.close();
+
+    const reopened = await open(vault);
+    const saved = (await reopened.listSnapshots(garden)).map((snapshot) => snapshot.doc);
+    expect(saved).toEqual(expect.arrayContaining([doc('Mine'), doc('Theirs')]));
+    await reopened.close();
+  });
+
+  it('does not overwrite the external edit if its history cannot be saved', async () => {
+    const vault = new MemoryVault({ 'Note.md': 'Original\n' });
+    const session = await open(vault);
+    const id = idOf(session, 'Note');
+    session.execute({ type: 'page.setDoc', id, doc: doc('Mine'), now: 5 });
+    vault.external({ 'Note.md': 'Theirs\n' });
+    // The first write detects the conflict. The next attempt cannot write its recovery copy.
+    const apply = vault.apply.bind(vault);
+    vi.spyOn(vault, 'apply')
+      .mockImplementationOnce(apply)
+      .mockResolvedValueOnce([{ ok: false, code: 'error', message: 'Cannot save history.' }]);
+    expect(await session.flush()).toBe(false);
+    expect(vault.text('Note.md')).toBe('Theirs\n');
+    expect(await session.listSnapshots(id)).toEqual([]);
+
+    expect(await session.flush()).toBe(true);
+    expect(vault.text('Note.md')).toBe('Mine\n');
+    await session.close();
+    const reopened = await open(vault);
+    const saved = (await reopened.listSnapshots(id)).map((snapshot) => snapshot.doc);
+    expect(saved).toHaveLength(2);
+    expect(saved).toEqual(expect.arrayContaining([doc('Mine'), doc('Theirs')]));
+    await reopened.close();
   });
 });
 
