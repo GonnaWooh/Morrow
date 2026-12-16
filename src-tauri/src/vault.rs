@@ -1317,10 +1317,13 @@ mod tests {
         let file = folder.join("a.md");
         let modified =
             |p: &PathBuf| Event::new(EventKind::Modify(ModifyKind::Any)).add_path(p.clone());
-        assert_eq!(changed_paths([modified(&folder)]), [folder.clone()]);
+        assert_eq!(
+            changed_paths([modified(&folder)]),
+            std::slice::from_ref(&folder)
+        );
         assert_eq!(
             changed_paths([modified(&file), modified(&folder), modified(&file)]),
-            [file.clone()]
+            std::slice::from_ref(&file)
         );
         let moved = Event::new(EventKind::Modify(ModifyKind::Name(
             notify::event::RenameMode::To,
