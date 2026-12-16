@@ -575,3 +575,26 @@ describe('changing a file in place', () => {
     await session.close();
   });
 });
+
+it('resolves wiki attachments as local links without turning them into embeds', async () => {
+  const vault = new MemoryVault({
+    'notes/Note.md':
+      'See [[docs/Balance Sheet.xlsm|sheet]] and [[Here]].\n\n[[own.pdf|local]]\n\n[[../../own.pdf]] [[%2e%2e/%2e%2e/own.pdf]] [[/docs/Balance Sheet.xlsm]] [[file:own.pdf]]',
+    'docs/Balance Sheet.xlsm': 'data',
+    'notes/own.pdf': 'pdf',
+    'notes/Here.md': 'note',
+  });
+  const session = await open(vault);
+  const body = session.getState().docs[idOf(session, 'Note')]!.content!;
+  const nodes = body.flatMap((block) => block.content ?? []);
+  expect(
+    nodes
+      .filter((n) => n.marks?.some((m) => m.type === 'link'))
+      .map((n) => [n.text, n.marks![0]!.attrs!.href]),
+  ).toEqual([
+    ['sheet', '../docs/Balance%20Sheet.xlsm'],
+    ['local', './own.pdf'],
+  ]);
+  expect(nodes.filter((n) => n.type === 'pageLink' && !n.attrs?.id)).toHaveLength(4);
+  expect(nodes.some((n) => n.attrs?.id === idOf(session, 'Here'))).toBe(true);
+});
