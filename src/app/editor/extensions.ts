@@ -313,6 +313,19 @@ const ToggleShortcut = Extension.create({
 // in markdown. tiptap's own code shuts every other mark out
 const InlineCode = Code.extend({ excludes: '' });
 
+// Keep the resolved file across editor transactions, never import it from pasted HTML.
+const WikiFileLinks = Extension.create({
+  name: 'wikiFileLinks',
+  addGlobalAttributes() {
+    return [
+      {
+        types: ['link'],
+        attributes: { wikiFile: { default: null, rendered: false, parseHTML: () => null } },
+      },
+    ];
+  },
+});
+
 export function createExtensions(options: ExtensionOptions): AnyExtension[] {
   return [
     BlockIds,
@@ -344,6 +357,7 @@ export function createExtensions(options: ExtensionOptions): AnyExtension[] {
     LetteredShortcut,
     ToggleShortcut,
     InlineCode,
+    WikiFileLinks,
     CodeBlock,
     Highlight,
     TextColor,

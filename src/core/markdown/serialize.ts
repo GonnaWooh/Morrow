@@ -1,4 +1,7 @@
 import { REPEAT_MARK } from '../repeat';
+import { basename } from '../vault/paths';
+import { wikiFileOf } from '../vault/wikiFile';
+import type { WikiFile } from '../vault/wikiFile';
 import { BACKGROUND_HEX, COLORS, TEXT_HEX } from '../model';
 import type { ColorName, DocMark, DocNode, PageId } from '../model';
 
@@ -8,7 +11,7 @@ export interface SerializeOptions {
   // how a wiki link names its page, a file name or a vault path, defaults to the title
   linkTarget?: (id: PageId) => string | null;
   // relative path an exported file is written to, null when it is not exported
-  filePath?: (fileId: string) => string | null;
+  filePath?: (fileId: string, wiki?: WikiFile) => string | null;
 }
 
 const MARK_ORDER = ['link', 'bold', 'italic', 'strike', 'underline', 'highlight', 'textColor'];
@@ -492,7 +495,9 @@ function inline(nodes: DocNode[], options: SerializeOptions, inTable = false): s
 
     const marks = sortMarks(node.marks ?? []);
     const isCode = marks.some((mark) => mark.type === 'code');
-    const wrapping = marks.filter((mark) => mark.type !== 'code');
+    const link = marks.find((mark) => mark.type === 'link');
+    const file = wikiFileOf(link?.attrs);
+    const wrapping = marks.filter((mark) => mark.type !== 'code' && !(file && mark === link));
     const [, lead = '', core = '', trail = ''] = /^(\s*)([\s\S]*?)(\s*)$/.exec(node.text) ?? [];
 
     let keep = 0;
@@ -507,7 +512,13 @@ function inline(nodes: DocNode[], options: SerializeOptions, inTable = false): s
       out += MARK_OPEN[mark.type]!(mark);
       open.push(mark);
     }
-    out += isCode ? codeSpan(core) : escapeText(core);
+    if (file) {
+      // A standalone Markdown link is lifted to an attachment on read. Keep wiki links inline.
+      const path = options.filePath?.(file.fileId, file);
+      const target = path ? path.replace(/[%[\]|]/g, encodeURIComponent) : file.target;
+      const alias = file.alias === null && core === basename(target) ? null : core;
+      out += wikiLink({ type: 'pageLink', attrs: { target, alias } }, options, inTable);
+    } else out += isCode ? codeSpan(core) : escapeText(core);
     pendingSpace = trail;
   }
   closeTo(0);

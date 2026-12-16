@@ -1,5 +1,5 @@
 import { canvasFromDoc } from './canvas';
-import { cloneDoc, fileIdsInDoc, isRecord } from './doc';
+import { cloneDoc, fileIdsInDoc, isRecord, linkedFileIds } from './doc';
 import { findDailyNote, findJournal } from './daily';
 import { readImportedFile } from './importer';
 import { refreshLinkLabels } from './links';
@@ -61,6 +61,7 @@ export function referencedFileIds(state: WorkspaceState): Set<FileId> {
   const ids = new Set<FileId>();
   for (const doc of Object.values(state.docs)) {
     for (const id of fileIdsInDoc(doc)) ids.add(id);
+    for (const id of linkedFileIds(doc)) ids.add(id);
     for (const node of canvasFromDoc(doc).nodes) if (node.type === 'file') ids.add(node.file);
   }
   for (const page of Object.values(state.pages)) if (page.cover) ids.add(page.cover);

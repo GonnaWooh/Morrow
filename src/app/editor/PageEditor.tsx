@@ -59,6 +59,7 @@ import {
   isCopiedBlockId,
   LinkMenu,
   noteMouseButton,
+  editorHref,
   openHref,
   TableMenu,
 } from './EditorMenus';
@@ -737,12 +738,13 @@ export function PageEditor({ pageId, doc, editable, find, anchor, onExitTop, onD
         },
         handleClickOn: (_view, _pos, node, _nodePos, event) => {
           // ctrl or cmd click follows links like a browser would, a page opening in a tab behind this one
-          const href = node.marks?.find((mark) => mark.type.name === 'link')?.attrs.href;
+          const link = node.marks?.find((mark) => mark.type.name === 'link');
+          const href = link && editorHref(link.attrs);
           if (href && (event.ctrlKey || event.metaKey)) {
             event.preventDefault();
-            const page = pageIdFromHref(String(href));
+            const page = pageIdFromHref(href);
             if (page) openTab(`#/page/${encodeURIComponent(page)}`, { background: !event.shiftKey });
-            else openHref(String(href));
+            else openHref(href);
             return true;
           }
           return false;
