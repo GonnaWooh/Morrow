@@ -833,3 +833,25 @@ it('coalesces spelling replies during IME composition', async () => {
   await new Promise((resolve) => setTimeout(resolve, 10));
   expect(dispatch).toHaveBeenCalledTimes(1);
 });
+
+it('redraws once when a spelling update arrives just after compositionend', async () => {
+  vi.useFakeTimers();
+  try {
+    const target = make({ type: 'doc', content: [p('text')] });
+    const view = target.view;
+    const composing = vi.spyOn(view, 'composing', 'get').mockReturnValue(true);
+    const dispatch = vi.spyOn(view, 'dispatch');
+    forgetSpelling();
+    expect(dispatch).not.toHaveBeenCalled();
+
+    composing.mockReturnValue(false);
+    view.dom.dispatchEvent(new Event('compositionend'));
+    // A second update arrives before the deferred redraw runs.
+    await Promise.resolve();
+    forgetSpelling();
+    vi.advanceTimersByTime(15);
+    expect(dispatch).toHaveBeenCalledTimes(1);
+  } finally {
+    vi.useRealTimers();
+  }
+});
