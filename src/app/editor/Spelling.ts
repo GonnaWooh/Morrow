@@ -167,6 +167,10 @@ export const Spelling = Extension.create({
           let deferred = false;
           const refresh = () => {
             if (editor.isDestroyed) return;
+            if (deferred && timer) {
+              clearTimeout(timer);
+              timer = null;
+            }
             deferred = view.composing;
             if (!deferred) view.dispatch(view.state.tr.setMeta(key, true));
           };
