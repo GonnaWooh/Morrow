@@ -210,7 +210,7 @@ function defaultLocale(): SupportedLocale {
     if (lang.startsWith('es')) return 'es';
     if (lang.startsWith('pt')) return 'pt';
     if (lang.startsWith('ru')) return 'ru';
-    if (lang.startsWith('ko')) return 'ko';
+    if (lang === 'ko' || lang.startsWith('ko-')) return 'ko';
   }
   return 'en';
 }
