@@ -1655,6 +1655,8 @@ export const pt: TranslationSchema = {
     noMarkdownFound: 'Nenhum arquivo Markdown foi encontrado.',
     alreadyPresent: '{count} já existentes',
     couldNotRead: '{count} não puderam ser lidos',
+    equivalentPaths:
+      'O Morrow ignorou um arquivo porque o nome coincide com “{path}”. Feche o cofre, dê nomes diferentes aos arquivos e abra o cofre novamente.',
     syncNeedsDesktop: 'A sincronização precisa do app para computador.',
     peerDifferentVault:
       '{name} está com outro cofre aberto ({vault}). Abra o mesmo cofre nos dois ou copie-o primeiro.',

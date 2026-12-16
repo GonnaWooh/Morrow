@@ -752,3 +752,84 @@ it('resolves wiki attachments as local links without turning them into embeds', 
   expect(nodes.filter((n) => n.type === 'pageLink' && !n.attrs?.id)).toHaveLength(4);
   expect(nodes.some((n) => n.attrs?.id === idOf(session, 'Here'))).toBe(true);
 });
+
+describe('Unicode names in live vault changes', () => {
+  const nfc = '한글.md'.normalize('NFC');
+  const nfd = nfc.normalize('NFD');
+
+  it('keeps the page and follows the on-disk spelling after a rename in one batch', async () => {
+    const vault = new MemoryVault({ [nfc]: 'Original\n' });
+    const session = await open(vault);
+    const id = idOf(session, '한글');
+    vault.external({ [nfc]: null, [nfd]: 'Original\n' });
+    const ids = Object.keys(session.getState().pages);
+    const path = session.pathOf(id);
+    await session.close();
+    expect(ids).toEqual([id]);
+    expect(path).toBe(nfd);
+  });
+
+  it('does not redirect an edit to a second file with an equivalent name', async () => {
+    const vault = new MemoryVault({ [nfc]: 'Original\n' });
+    const session = await open(vault);
+    const id = idOf(session, '한글');
+    const warnings: string[] = [];
+    session.onExternal(({ equivalentPath }) => {
+      if (equivalentPath) warnings.push(equivalentPath);
+    });
+    vault.external({ [nfd]: 'Another file\n' });
+    expect(warnings).toEqual([nfc]);
+    expect(session.pathOf(id)).toBe(nfc);
+    expect(session.getState().docs[id]).toEqual(doc('Original'));
+    await run(session, { type: 'page.setDoc', id, doc: doc('Edited'), now: Date.now() });
+    expect(vault.text(nfd)).toBe('Another file\n');
+    expect(vault.text(nfc)).toBe('Edited\n');
+    vault.external({ [nfd]: null });
+    expect(session.pathOf(id)).toBe(nfc);
+    await session.close();
+  });
+
+  it('matches the new spelling first even when the contents also changed', async () => {
+    const vault = new MemoryVault({ [nfd]: 'Original\n' });
+    const session = await open(vault);
+    const id = Object.keys(session.getState().pages)[0]!;
+    vault.external({ [nfc]: 'Updated\n', [nfd]: null });
+    expect(session.pathOf(id)).toBe(nfc);
+    expect(session.getState().docs[id]).toEqual(doc('Updated'));
+    await run(session, { type: 'page.setDoc', id, doc: doc('Edited'), now: Date.now() });
+    expect(vault.paths()).toEqual([nfc]);
+    expect(vault.text(nfc)).toBe('Edited\n');
+    await session.close();
+  });
+
+  it('saves a pending edit to the renamed file without recreating the old spelling', async () => {
+    const vault = new MemoryVault({ [nfc]: 'Original\n' });
+    const session = await open(vault);
+    const id = idOf(session, '한글');
+    session.execute({ type: 'page.setDoc', id, doc: doc('Mine'), now: Date.now() });
+    vault.external({ [nfd]: 'Theirs\n', [nfc]: null });
+    await session.flush();
+    expect(vault.paths()).toEqual([nfd]);
+    expect(vault.text(nfd)).toBe('Mine\n');
+    const history = await session.listSnapshots(id);
+    expect(history.some((snapshot) => JSON.stringify(snapshot.doc).includes('Theirs'))).toBe(true);
+    await session.close();
+  });
+
+  it('skips both ambiguous arrivals without dropping unrelated changes', async () => {
+    const vault = new MemoryVault({ 'Note.md': 'Original\n' });
+    const session = await open(vault);
+    const id = idOf(session, 'Note');
+    vault.external({ [nfc]: 'One\n', [nfd]: 'Two\n', 'Note.md': 'Updated\n' });
+    expect(Object.keys(session.getState().pages)).toEqual([id]);
+    expect(session.getState().docs[id]).toEqual(doc('Updated'));
+    // a new page with the same name must not overwrite a skipped file on the conflict retry
+    session.execute({ type: 'page.create', id: 'new', parentId: null, title: '한글', now: Date.now() });
+    expect(await session.flush()).toBe(false);
+    await run(session, { type: 'page.rename', id: 'new', title: 'Safe', now: Date.now() });
+    expect(vault.text('Safe.md')).toBeDefined();
+    await session.close();
+    expect(vault.text(nfc)).toBe('One\n');
+    expect(vault.text(nfd)).toBe('Two\n');
+  });
+});

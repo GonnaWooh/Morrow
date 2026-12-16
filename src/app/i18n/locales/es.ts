@@ -1655,6 +1655,8 @@ export const es: TranslationSchema = {
     noMarkdownFound: 'No se encontraron archivos Markdown.',
     alreadyPresent: '{count} ya existentes',
     couldNotRead: '{count} no se pudieron leer',
+    equivalentPaths:
+      'Morrow omitió un archivo porque su nombre coincide con «{path}». Cierra la bóveda, pon nombres distintos a los archivos y vuelve a abrirla.',
     syncNeedsDesktop: 'La sincronización necesita la app de escritorio.',
     peerDifferentVault:
       '{name} tiene abierta otra bóveda ({vault}). Abre la misma bóveda en ambos o cópiala primero.',

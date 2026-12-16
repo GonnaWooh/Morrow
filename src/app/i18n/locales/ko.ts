@@ -1541,6 +1541,8 @@ export const ko: TranslationSchema = {
     noMarkdownFound: '마크다운 파일을 찾지 못했습니다.',
     alreadyPresent: '{count}개 이미 있음',
     couldNotRead: '{count}개 읽지 못함',
+    equivalentPaths:
+      '‘{path}’와 이름이 같은 파일은 불러오지 않았습니다. 볼트를 닫고 두 파일의 이름을 다르게 바꾼 뒤 다시 열어 주세요.',
     syncNeedsDesktop: '동기화에는 데스크톱 앱이 필요합니다.',
     peerDifferentVault:
       '{name}에 다른 볼트({vault})가 열려 있습니다. 양쪽에서 같은 볼트를 열거나 먼저 복사해 주세요.',
