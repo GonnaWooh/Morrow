@@ -190,6 +190,8 @@ export class VaultRepository implements WorkspaceRepository {
     } catch (error) {
       // A move may already have reached disk before a later operation failed.
       this.registryDirty = true;
+      // Planned snapshots may not have reached disk. Reload them before retrying.
+      this.history.clear();
       throw error;
     } finally {
       this.saving--;
@@ -512,9 +514,18 @@ export class VaultRepository implements WorkspaceRepository {
       const op = pending[failedAt]!;
       // a new note must never retry over an untracked file, including one skipped for an ambiguous name
       if (!failed.ok && failed.code === 'conflict' && op.op === 'write' && op.id && op.expect !== null) {
-        // the file changed on disk in the meantime, that version is kept in page history before it is replaced
-        if (failed.current !== null) await this.keepDiskVersion(op.id, failed.current, state.pages[op.id]);
         pending = [{ ...op, expect: failed.current }, ...pending.slice(failedAt + 1)];
+        if (failed.current !== null) {
+          const history = await this.diskVersionOp(op.id, failed.current, state.pages[op.id]);
+          if (history?.op === 'write') {
+            // The merged history supersedes the planned snapshot. Write it first so a failure
+            // stops the batch before the external version is replaced.
+            pending = [
+              history,
+              ...pending.filter((item) => item.op !== 'write' || item.path !== history.path),
+            ];
+          }
+        }
         continue;
       }
       this.layout = layout;
@@ -742,20 +753,22 @@ export class VaultRepository implements WorkspaceRepository {
     if (result && !result.ok) throw new Error(result.message);
   }
 
-  private async keepDiskVersion(pageId: PageId, text: string, page: PageMeta | undefined): Promise<void> {
+  private async diskVersionOp(
+    pageId: PageId,
+    text: string,
+    page: PageMeta | undefined,
+  ): Promise<VaultOp | null> {
     // The batch may be changing encryption. Never keep an encrypted page as plain text.
-    if (isEncryptedText(text) || page?.encrypted) return;
+    if (isEncryptedText(text) || page?.encrypted) return null;
     const doc = page?.kind === 'canvas' ? safeCanvas(text) : markdownToDoc(readPageText(text).body);
-    if (!doc) return;
-    const snapshot: Snapshot = {
+    if (!doc) return null;
+    return this.historyOp({
       id: this.newId(),
       pageId,
       title: page?.title ?? '',
       doc,
       createdAt: Date.now(),
-    };
-    const op = await this.historyOp(snapshot);
-    if (op) await this.bridge.apply([op]);
+    });
   }
 
   async listSnapshots(pageId: PageId): Promise<Snapshot[]> {
