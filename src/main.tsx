@@ -29,6 +29,7 @@ import { desktop } from './app/platform/desktop';
 import { newId } from './app/platform/files';
 import { desktopVaultBridge } from './app/platform/vault';
 import { resolvedTheme, getPreferences } from './app/platform/preferences';
+import { t } from './app/i18n';
 import { toast } from './app/ui';
 import { setSession } from './app/workspace';
 import { startPlugins } from './app/plugins';
@@ -62,6 +63,10 @@ async function openWorkspace(): Promise<BootState> {
   if (!opened.ok) return { kind: 'error', message: opened.error };
   const session = opened.value;
   session.beforeExternal = commitEditors;
+  session.onExternal(({ equivalentPath }) => {
+    if (equivalentPath)
+      toast(t('toasts.equivalentPaths', { path: equivalentPath }), { tone: 'error', durationMs: 12_000 });
+  });
   const copyLegacy = sessionStorage.getItem(COPY_LEGACY_KEY) === '1';
   sessionStorage.removeItem(COPY_LEGACY_KEY);
   if (copyLegacy) {

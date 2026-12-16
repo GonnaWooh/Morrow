@@ -1653,6 +1653,8 @@ export const ru: TranslationSchema = {
     noMarkdownFound: 'Файлы Markdown не найдены.',
     alreadyPresent: 'уже есть: {count}',
     couldNotRead: 'не удалось прочитать: {count}',
+    equivalentPaths:
+      'Morrow пропустил файл, имя которого совпадает с «{path}». Закройте хранилище, дайте файлам разные имена и снова откройте хранилище.',
     syncNeedsDesktop: 'Для синхронизации нужно настольное приложение.',
     peerDifferentVault:
       'На {name} открыто другое хранилище ({vault}). Откройте одно и то же хранилище на обоих или сначала скопируйте его.',

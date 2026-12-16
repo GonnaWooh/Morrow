@@ -477,7 +477,8 @@ export class VaultRepository implements WorkspaceRepository {
       if (failedAt === -1) throw new Error('The desktop shell stopped before finishing the save.');
       const failed = results[failedAt]!;
       const op = pending[failedAt]!;
-      if (!failed.ok && failed.code === 'conflict' && op.op === 'write' && op.id) {
+      // a new note must never retry over an untracked file, including one skipped for an ambiguous name
+      if (!failed.ok && failed.code === 'conflict' && op.op === 'write' && op.id && op.expect !== null) {
         // the file changed on disk in the meantime, that version is kept in page history before it is replaced
         if (failed.current !== null) await this.keepDiskVersion(op.id, failed.current);
         pending = [{ ...op, expect: failed.current }, ...pending.slice(failedAt + 1)];
@@ -896,7 +897,7 @@ export class VaultRepository implements WorkspaceRepository {
     if (pageChanges.length === 0) return null;
 
     const byFile = new Map<string, PageId>();
-    for (const [id, placement] of this.layout) if (placement.file) byFile.set(pathKey(placement.file), id);
+    for (const [id, placement] of this.layout) if (placement.file) byFile.set(placement.file, id);
     const layout = new Map(this.layout);
     const pages = new Map<PageId, PageMeta>();
     const docs: Record<PageId, DocNode> = {};
@@ -908,29 +909,60 @@ export class VaultRepository implements WorkspaceRepository {
     const becameFolders = new Set<PageId>();
     const pageOf = (id: PageId) => pages.get(id) ?? state.pages[id];
 
-    // gone: a removed file whose text shows up at a new path is a rename and keeps its page
-    const deleted = pageChanges.filter((change) => change.text === null);
-    const written = pageChanges.filter((change) => change.text !== null && !change.dir);
+    // a deletion is only evidence about that exact disk path. a second spelling can be a separate file
+    const gone = new Set<PageId>();
+    const deleted = pageChanges
+      .filter((change) => change.text === null)
+      .map((change) => {
+        const inside = (path: string) => path === change.path || path.startsWith(`${change.path}/`);
+        // a page's note sits beside its subpage folder, so the folder going away only removes what was in it
+        const ids = change.dir
+          ? [...this.layout].filter(([, p]) => inside(p.file ?? p.folder)).map(([id]) => id)
+          : [byFile.get(change.path)].filter((id): id is PageId => id !== undefined);
+        for (const id of ids) gone.add(id);
+        return { change, ids };
+      });
+    // compare the whole batch before matching by text. a spelling-only rename can arrive in either order,
+    // even with other edits. never redirect a page to a second file if the first one is still present
+    const arrivals = new Map<string, string | null>();
+    let equivalentPath: string | undefined;
+    const writes = pageChanges.filter((change) => change.text !== null && !change.dir);
+    for (const { path } of writes) {
+      if (byFile.has(path)) continue;
+      const key = pathKey(path);
+      if (arrivals.has(key)) {
+        equivalentPath ??= path;
+        arrivals.set(key, null);
+      } else arrivals.set(key, path);
+    }
     const moves = new Map<string, PageId>();
-    for (const change of deleted) {
-      const lower = pathKey(change.path);
-      const inside = (path: string) => {
-        const candidate = pathKey(path);
-        return candidate === lower || candidate.startsWith(`${lower}/`);
-      };
-      // a page's note sits beside its subpage folder, so the folder going away only removes what was in it
-      const ids = change.dir
-        ? [...this.layout].filter(([, p]) => (p.file ? inside(p.file) : inside(p.folder))).map(([id]) => id)
-        : [byFile.get(lower)].filter((id): id is PageId => id !== undefined);
+    const renamed = new Map<PageId, string>();
+    if (arrivals.size) {
+      for (const [file, id] of byFile) {
+        const key = pathKey(file);
+        const target = arrivals.get(key);
+        if (!target) continue;
+        if (!gone.has(id)) {
+          equivalentPath ??= file;
+          arrivals.set(key, null);
+        } else {
+          moves.set(target, id);
+          renamed.set(id, target);
+        }
+      }
+    }
+    const written = writes.filter(({ path }) => byFile.has(path) || arrivals.get(pathKey(path)) === path);
+
+    // gone: a removed file whose text shows up at a new path is a rename and keeps its page
+    for (const { change, ids } of deleted) {
       for (const id of ids) {
+        if (renamed.has(id)) continue;
         const text = this.texts.get(id);
         const target =
           text !== undefined
             ? written.find(
                 (candidate) =>
-                  candidate.text === text &&
-                  !byFile.has(pathKey(candidate.path)) &&
-                  !moves.has(candidate.path),
+                  candidate.text === text && !byFile.has(candidate.path) && !moves.has(candidate.path),
               )
             : undefined;
         if (target) {
@@ -980,8 +1012,8 @@ export class VaultRepository implements WorkspaceRepository {
     for (const change of written) {
       const text = change.text!;
       const ours = this.wroteAt.get(pathKey(change.path));
-      if (ours !== undefined && change.mtime > 0 && change.mtime < ours) continue;
-      const known = byFile.get(pathKey(change.path)) ?? moves.get(change.path);
+      if (!moves.has(change.path) && ours !== undefined && change.mtime > 0 && change.mtime < ours) continue;
+      const known = byFile.get(change.path) ?? moves.get(change.path);
       const reread = again.has(change.path);
       if (known !== undefined && text === this.texts.get(known) && !moves.has(change.path) && !reread)
         continue;
@@ -1008,7 +1040,12 @@ export class VaultRepository implements WorkspaceRepository {
       const page: PageMeta = { ...base, parentId, updatedAt };
       if (parentFolder === TRASH_DIR) page.trashedAt = page.trashedAt ?? Date.now();
       else if (dirname(this.layout.get(id)?.folder ?? '') === TRASH_DIR) page.trashedAt = null;
-      layout.set(id, { file: change.path, folder });
+      // the subpage folder can use a different spelling from the note beside it
+      const previous = this.layout.get(id)?.folder;
+      layout.set(id, {
+        file: change.path,
+        folder: previous?.normalize() === folder.normalize() ? previous : folder,
+      });
       texts.set(id, text);
       const read = this.readFile(change.path, text, page, state, layout);
       if (read.ok) {
@@ -1023,17 +1060,22 @@ export class VaultRepository implements WorkspaceRepository {
       }
     }
 
-    if (pages.size === 0 && removed.size === 0) return null;
+    if (pages.size === 0 && removed.size === 0 && !equivalentPath) return null;
     const patch: ExternalPatch = {
       pages: [...pages.values()],
       docs,
       removed: [...removed],
       unreadable: [...unreadable],
       readable: [...readable],
+      ...(equivalentPath ? { equivalentPath } : {}),
     };
     return {
       patch,
       commit: (accepted) => {
+        // a dirty page keeps its unsaved content, but its next save must follow the file to its new name
+        for (const [id, file] of renamed) {
+          if (!accepted.has(id)) this.layout.set(id, { ...this.layout.get(id)!, file });
+        }
         for (const id of accepted) {
           if (removed.has(id)) {
             this.layout.delete(id);

@@ -1643,6 +1643,8 @@ export const en = {
     noMarkdownFound: 'No Markdown files were found.',
     alreadyPresent: '{count} already present',
     couldNotRead: '{count} could not be read',
+    equivalentPaths:
+      'Morrow skipped a file because its name matches “{path}”. Close the vault, give the files distinct names, then reopen it.',
     syncNeedsDesktop: 'Sync needs the desktop app.',
     peerDifferentVault:
       '{name} has a different vault open ({vault}). Open the same vault on both, or copy it over first.',

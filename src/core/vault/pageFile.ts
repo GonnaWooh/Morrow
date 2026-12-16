@@ -101,7 +101,7 @@ export function managedFrontmatter(
 ): Map<string, unknown> {
   const out = new Map<string, unknown>();
   const title = displayTitle(page);
-  if (title !== impliedTitle(fileBase, page.dailyDate)) out.set('title', title);
+  if (title.normalize() !== impliedTitle(fileBase, page.dailyDate).normalize()) out.set('title', title);
   if (page.icon && page.kind !== 'canvas') out.set('icon', page.icon);
   if (page.cover && page.kind !== 'canvas') out.set('cover', page.cover);
   if (FILE_KINDS.has(page.kind)) out.set('kind', page.kind);
