@@ -1165,34 +1165,18 @@ export async function restoreVersion(snapshot: Snapshot): Promise<boolean> {
   return true;
 }
 
-const lastAutoBackup = new WeakMap<ReturnType<typeof getSession>, number>();
-let backingUp: Promise<void> | null = null;
+let lastAutoBackup = 0;
 
 // desktop only, keeps rolling json copies next to the app data
 export async function writeAutoBackup(force = false): Promise<void> {
   if (!desktop) return;
-  const session = getSession();
-  while (backingUp) await backingUp;
-  if (session !== getSession()) return;
-  let latest = 0;
-  for (const page of Object.values(getState().pages)) latest = Math.max(latest, page.updatedAt);
-  if (!force && (lastAutoBackup.get(session) ?? 0) >= latest) return;
-  backingUp = saveAutoBackup(session, latest);
-  try {
-    await backingUp;
-  } finally {
-    backingUp = null;
-  }
-}
-
-async function saveAutoBackup(session: ReturnType<typeof getSession>, latest: number): Promise<void> {
-  if (!desktop) return;
+  const state = getState();
+  const latest = Math.max(0, ...Object.values(state.pages).map((page) => page.updatedAt));
+  if (!force && latest <= lastAutoBackup) return;
   try {
     // files in a vault are already on disk as they are, automatic backups only need the pages
-    const json = await backupJson(session.location === null);
-    if (session !== getSession()) return;
-    const result = await desktop.writeAutoBackup(json);
-    if (result.ok) lastAutoBackup.set(session, latest);
+    const result = await desktop.writeAutoBackup(await backupJson(getSession().location === null));
+    if (result.ok) lastAutoBackup = latest;
     else toast(t('toasts.autoBackupFailed', { error: result.error }), { tone: 'error' });
   } catch (error) {
     toast(t('toasts.autoBackupFailed', { error: message(error) }), { tone: 'error' });

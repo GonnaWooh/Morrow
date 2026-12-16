@@ -25,3 +25,21 @@ it('waits for idle, caps postponement and stops on teardown', () => {
     vi.useRealTimers();
   }
 });
+
+it('cancels a backup already waiting for idle when the workspace unmounts', () => {
+  vi.useFakeTimers();
+  const input = new EventTarget();
+  const save = vi.fn();
+  const stop = scheduleBackups(input, save);
+  try {
+    vi.advanceTimersByTime(29_900);
+    input.dispatchEvent(new Event('input'));
+    vi.advanceTimersByTime(100);
+    stop();
+    vi.advanceTimersByTime(60_000);
+    expect(save).not.toHaveBeenCalled();
+  } finally {
+    stop();
+    vi.useRealTimers();
+  }
+});
