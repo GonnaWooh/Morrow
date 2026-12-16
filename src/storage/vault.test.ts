@@ -816,6 +816,10 @@ describe('Unicode names in live vault changes', () => {
     const history = await session.listSnapshots(id);
     expect(history.some((snapshot) => JSON.stringify(snapshot.doc).includes('Theirs'))).toBe(true);
     await session.close();
+    const reopened = await open(vault);
+    expect(reopened.pathOf(id)).toBe(nfd);
+    expect((await reopened.listSnapshots(id)).map((entry) => entry.doc)).toContainEqual(doc('Theirs'));
+    await reopened.close();
   });
 
   it('skips both ambiguous arrivals without dropping unrelated changes', async () => {
