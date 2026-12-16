@@ -1165,8 +1165,11 @@ export async function restoreVersion(snapshot: Snapshot): Promise<boolean> {
   return true;
 }
 
-// immutable state identifies a snapshot even when two edits share a timestamp or a page was deleted
-const autoBackups = new WeakMap<ReturnType<typeof getState>, Promise<void>>();
+// two edits can share a timestamp, and deleting a page can move the latest timestamp backwards
+const autoBackups = new WeakMap<
+  ReturnType<typeof getSession>,
+  { revision: number; writing: Promise<void> }
+>();
 
 // desktop only, keeps rolling json copies next to the app data
 export async function writeAutoBackup(force = false): Promise<void> {
@@ -1184,15 +1187,19 @@ export async function writeAutoBackup(force = false): Promise<void> {
   }
   if (getSession() !== session) return;
   const state = session.getState();
-  if (!force && !Object.keys(state.pages).length) return;
-  const existing = autoBackups.get(state);
-  if (!force && existing) return existing;
+  const revision = session.revisionForBackup;
+  const existing = autoBackups.get(session);
+  if (!force && existing?.revision === revision) return existing.writing;
+  if (!force && !Object.values(state.pages).some((page) => !page.encrypted)) return;
 
   // closing with newer edits must not wait behind an earlier snapshot
+  const forget = () => {
+    if (autoBackups.get(session)?.writing === writing) autoBackups.delete(session);
+  };
   const save = async () => {
     const files = await backupFiles(session.location === null);
-    if (getSession() !== session || session.getState() !== state) {
-      autoBackups.delete(state);
+    if (getSession() !== session || session.revisionForBackup !== revision) {
+      forget();
       return;
     }
     const json = JSON.stringify(createBackup(state, new Date(), files));
@@ -1200,9 +1207,9 @@ export async function writeAutoBackup(force = false): Promise<void> {
     if (!result.ok) throw new Error(result.error);
   };
   const writing = save().catch((error: unknown) => {
-    autoBackups.delete(state);
+    forget();
     failed(error);
   });
-  autoBackups.set(state, writing);
+  autoBackups.set(session, { revision, writing });
   return writing;
 }

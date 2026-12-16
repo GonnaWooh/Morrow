@@ -1,6 +1,9 @@
 // @vitest-environment happy-dom
 import { beforeEach, expect, it, vi } from 'vitest';
 import { newPageMeta } from '../core/model';
+import { MemoryVault } from '../storage/memoryVault';
+import { WorkspaceSession } from '../storage/session';
+import { VaultRepository } from '../storage/vaultRepository';
 import { writeAutoBackup } from './operations';
 
 const { write, flush, session } = vi.hoisted(() => ({
@@ -14,7 +17,7 @@ vi.mock('./ui', () => ({ toast: vi.fn() }));
 
 function openVault(title: string) {
   const state = { pages: { a: newPageMeta({ id: 'a', parentId: null, title, updatedAt: 1 }) }, docs: {} };
-  const vault = { getState: () => state, location: 'notes', flush };
+  const vault = { getState: () => state, location: 'notes', revisionForBackup: 0, flush };
   session.mockReturnValue(vault);
   return vault;
 }
@@ -38,6 +41,7 @@ it('shares an unchanged snapshot but does not queue a closing edit behind an old
   await vi.waitFor(() => expect(write).toHaveBeenCalledTimes(1));
   const edited = openVault('edited at the same timestamp');
   vault.getState = edited.getState;
+  vault.revisionForBackup++;
   session.mockReturnValue(vault);
   await writeAutoBackup();
   expect(write).toHaveBeenCalledTimes(2);
@@ -71,7 +75,35 @@ it('does not collect a snapshot from a vault opened during the previous flush', 
 
 it('does not rotate out useful snapshots when opening an empty vault', async () => {
   const state = { pages: {}, docs: {} };
-  session.mockReturnValue({ location: 'empty', getState: () => state, flush });
+  session.mockReturnValue({ location: 'empty', revisionForBackup: 0, getState: () => state, flush });
   await writeAutoBackup();
   expect(write).not.toHaveBeenCalled();
+});
+
+it('does not write an empty snapshot when every page is encrypted', async () => {
+  const vault = openVault('private');
+  vault.getState().pages.a.encrypted = true;
+  await writeAutoBackup();
+  expect(write).not.toHaveBeenCalled();
+});
+
+it('ignores opening a note but includes the next external edit', async () => {
+  const disk = new MemoryVault({ 'A.md': 'first' });
+  let next = 0;
+  const opened = await WorkspaceSession.open(new VaultRepository(disk, () => 'id' + ++next));
+  if (!opened.ok) throw new Error(opened.error);
+  const vault = opened.value;
+  session.mockReturnValue(vault);
+  const id = Object.keys(vault.getState().pages)[0]!;
+  await writeAutoBackup();
+  vault.execute({ type: 'page.markOpened', id, now: 10 });
+  await writeAutoBackup();
+  vault.executeAll([{ type: 'page.markOpened', id, now: 20 }]);
+  await writeAutoBackup();
+  expect(write).toHaveBeenCalledTimes(1);
+  disk.external({ 'A.md': 'second' });
+  await writeAutoBackup();
+  expect(write).toHaveBeenCalledTimes(2);
+  expect(write.mock.calls[1]![0]).toContain('second');
+  await vault.close();
 });
