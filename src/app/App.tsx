@@ -45,10 +45,9 @@ import {
   useTabs,
 } from './tabs';
 import type { PaneId } from './tabs';
+import { scheduleBackups } from './backupTimer';
 import { flushPlaces } from './readingPlace';
 import { clearPropertyHistory, getSession, getState } from './workspace';
-
-import { scheduleBackups } from './backupTimer';
 
 // the assistant is only loaded for people who turned it on
 const AssistantPanel = lazy(() =>
