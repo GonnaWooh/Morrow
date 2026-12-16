@@ -569,7 +569,8 @@ function TitleField({
   useEffect(() => subscribeSpelling(() => setChecked((count) => count + 1)), []);
   usePreferences();
   const own = ownSpelling();
-  const wrong = own && !readOnly ? misspelledIn(page.title) : [];
+  const [composing, setComposing] = useState(false);
+  const wrong = own && !readOnly && !composing ? misspelledIn(page.title) : [];
   const [spellMenu, setSpellMenu] = useState<{
     word: string;
     from: number;
@@ -610,6 +611,8 @@ function TitleField({
         readOnly={readOnly}
         // the web view's own check stays off where morrow checks, or a word would be marked twice
         spellCheck={!own}
+        onCompositionStart={() => setComposing(true)}
+        onCompositionEnd={() => setComposing(false)}
         onContextMenu={(event) => {
           // a right click on a word marked as misspelled offers what it might have meant
           const hit = Array.from(mirrorRef.current?.querySelectorAll<HTMLElement>('.spell-error') ?? []).find(
@@ -638,6 +641,7 @@ function TitleField({
           run({ type: 'page.rename', id: page.id, title: event.target.value, now: Date.now() })
         }
         onKeyDown={(event) => {
+          if (event.nativeEvent.isComposing) return;
           const target = event.currentTarget;
           const atEnd =
             target.selectionStart === target.value.length && target.selectionEnd === target.value.length;

@@ -23,9 +23,26 @@ export function ownSpelling(): boolean {
 // like NASA, and anything shorter than two letters are left alone
 const WORD = /[\p{L}\p{M}]+(?:['’][\p{L}\p{M}]+)*/gu;
 function checkable(word: string): boolean {
-  if (word.length < 2 || word.length > 60) return false;
+  // no bundled dictionary recognises hangul, including decomposed jamo during input
+  if (word.length < 2 || word.length > 60 || /\p{Script=Hangul}/u.test(word)) return false;
   if (word === word.toUpperCase() && word !== word.toLowerCase()) return false;
   return true;
+}
+
+type Word = { word: string; from: number; to: number };
+
+// prosemirror reuses immutable text nodes in unchanged paragraphs
+const wordCache = new WeakMap<PMNode, Word[]>();
+function wordsInText(text: string): Word[] {
+  const found: Array<{ word: string; from: number; to: number }> = [];
+  for (const match of text.matchAll(WORD)) {
+    const word = match[0].replace(/’/g, "'");
+    const at = match.index ?? 0;
+    const before = text[at - 1];
+    if (before === '#' || before === '@' || before === '/' || before === '\\') continue;
+    if (checkable(word)) found.push({ word, from: at, to: at + match[0].length });
+  }
+  return found;
 }
 
 // the words in a page's text, where each is. code, links, maths and the like are skipped
@@ -36,16 +53,12 @@ export function wordsIn(doc: PMNode): Array<{ word: string; from: number; to: nu
     if (!node.isText) return true;
     if (parent?.type.spec.code) return false;
     if (node.marks.some((mark) => mark.type.name === 'code' || mark.type.name === 'link')) return false;
-    const text = node.text ?? '';
-    for (const match of text.matchAll(WORD)) {
-      const word = match[0].replace(/’/g, "'");
-      const at = match.index ?? 0;
-      // a word right next to # or @ is a tag or a mention, not a word
-      const before = text[at - 1];
-      if (before === '#' || before === '@' || before === '/' || before === '\\') continue;
-      if (!checkable(word)) continue;
-      out.push({ word, from: pos + at, to: pos + at + match[0].length });
+    let words = wordCache.get(node);
+    if (!words) {
+      words = wordsInText(node.text ?? '');
+      wordCache.set(node, words);
     }
+    for (const { word, from, to } of words) out.push({ word, from: pos + from, to: pos + to });
     return false;
   });
   return out;
@@ -90,14 +103,7 @@ export function forgetSpelling(word?: string): void {
 // the editor. words not known about yet are asked, and come back through subscribeSpelling
 export function misspelledIn(text: string): Array<{ word: string; from: number; to: number }> {
   if (!ownSpelling()) return [];
-  const found: Array<{ word: string; from: number; to: number }> = [];
-  for (const match of text.matchAll(WORD)) {
-    const word = match[0].replace(/’/g, "'");
-    const at = match.index ?? 0;
-    const before = text[at - 1];
-    if (before === '#' || before === '@' || before === '/' || before === '\\') continue;
-    if (checkable(word)) found.push({ word, from: at, to: at + match[0].length });
-  }
+  const found = wordsInText(text);
   ask(found.map((item) => item.word));
   return found.filter((item) => verdicts.get(item.word) === false);
 }
@@ -156,11 +162,20 @@ export const Spelling = Extension.create({
           // the web view's own check stays off where morrow checks, or each word would be marked twice
           attributes: (): Record<string, string> => (ownSpelling() ? { spellcheck: 'false' } : {}),
         },
-        view: () => {
+        view: (view) => {
           // answers arriving, a word added or the setting changing draw the marks again
+          let deferred = false;
           const refresh = () => {
-            if (!editor.isDestroyed) editor.view.dispatch(editor.state.tr.setMeta(key, true));
+            if (editor.isDestroyed) return;
+            deferred = view.composing;
+            if (!deferred) view.dispatch(view.state.tr.setMeta(key, true));
           };
+          const afterComposition = () => {
+            if (!deferred) return;
+            if (timer) clearTimeout(timer);
+            timer = setTimeout(refresh, 0);
+          };
+          view.dom.addEventListener('compositionend', afterComposition);
           listeners.add(refresh);
           const stop = subscribePreferences(refresh);
           let timer: ReturnType<typeof setTimeout> | null = null;
@@ -172,6 +187,7 @@ export const Spelling = Extension.create({
             },
             destroy: () => {
               if (timer) clearTimeout(timer);
+              view.dom.removeEventListener('compositionend', afterComposition);
               listeners.delete(refresh);
               stop();
             },

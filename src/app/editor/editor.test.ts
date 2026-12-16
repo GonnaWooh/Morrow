@@ -6,6 +6,7 @@ import type { DocNode } from '../../core/model';
 import { selectBlockRange } from './BlockSelect';
 import { changeCase, setBlockBackground, setHeading, turnInto } from './EditorMenus';
 import { createExtensions } from './extensions';
+import { forgetSpelling, wordsIn } from './Spelling';
 import { tagDecorations } from './Extras';
 import type { DecorationSet } from '@tiptap/pm/view';
 
@@ -809,4 +810,26 @@ describe('a repeating task ticked in the page', () => {
     expect(items[0]!.date > '2026-11-20').toBe(true);
     expect(items[1]).toEqual({ checked: true, date: '2026-11-20' });
   });
+});
+
+it('skips hangul and jamo without losing offsets in mixed text', () => {
+  const target = make({ type: 'doc', content: [p('한글 한 hello'), p('hello')] });
+  const doc = target.state.doc;
+  const found = wordsIn(doc);
+  expect(found.map(({ word }) => word)).toEqual(['hello', 'hello']);
+  for (const { from, to } of found) expect(doc.textBetween(from, to)).toBe('hello');
+});
+
+it('coalesces spelling replies during IME composition', async () => {
+  const target = make({ type: 'doc', content: [p('text')] });
+  const view = target.view;
+  const composing = vi.spyOn(view, 'composing', 'get').mockReturnValue(true);
+  const dispatch = vi.spyOn(view, 'dispatch');
+  forgetSpelling();
+  forgetSpelling();
+  expect(dispatch).not.toHaveBeenCalled();
+  composing.mockReturnValue(false);
+  view.dom.dispatchEvent(new Event('compositionend'));
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  expect(dispatch).toHaveBeenCalledTimes(1);
 });
