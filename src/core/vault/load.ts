@@ -13,6 +13,7 @@ import { readPageText, takeProperties } from './pageFile';
 import type { PageSource } from './pageFile';
 import { impliedTitle } from './pageFile';
 import {
+  pathKey,
   isAttachmentFolder,
   basename,
   dirname,
@@ -104,7 +105,9 @@ export function readRegistry(raw: unknown): Map<string, RegistryEntry> {
     if (num(value.trashed) !== undefined) entry.trashed = num(value.trashed)!;
     if (typeof value.parent === 'string' && ID_PATTERN.test(value.parent)) entry.parent = value.parent;
     if (typeof value.icon === 'string' && [...value.icon].length <= MAX_ICON_LENGTH) entry.icon = value.icon;
-    result.set(path, entry);
+    const key = path.normalize();
+    if (result.has(key)) throw new Error(`Duplicate workspace path: ${path}`);
+    result.set(key, entry);
   }
   return result;
 }
@@ -127,6 +130,18 @@ interface Candidate {
 }
 
 export function loadVault(scan: VaultScan, newId: () => string, now = Date.now()): LoadedVault {
+  const diskPaths = new Map<string, string>();
+  const check = (path: string) => {
+    const key = path.normalize();
+    const previous = diskPaths.get(key);
+    if (previous !== undefined && previous !== path)
+      throw new Error(`Two files have equivalent names: ${previous} and ${path}`);
+    diskPaths.set(key, path);
+  };
+  for (const { path } of scan.folders) check(path);
+  const folders = new Map(diskPaths);
+  for (const { path } of scan.files) check(path);
+  for (const path of scan.others) check(path);
   const registry = readRegistry(scan.registry);
   const recent = readRecent(scan.recent);
   const problems: string[] = [];
@@ -135,23 +150,25 @@ export function loadVault(scan: VaultScan, newId: () => string, now = Date.now()
 
   // page files, the folder of each page is its path without the extension
   const candidates: Candidate[] = [];
-  const pageFolders = new Set<string>();
+  const pageFolders = new Map<string, string>();
   for (const file of scan.files) {
     if (!isPageFile(file.path) || isHiddenPath(file.path) || file.path === TRASH_DIR) continue;
-    const folder = stripExtension(file.path);
+    const base = stripExtension(file.path);
+    const folder = folders.get(base.normalize()) ?? base;
     if (folder === TRASH_DIR) continue;
     candidates.push({ key: file.path, folder, file, mtime: file.mtime, birthtime: file.birthtime });
-    for (let dir = dirname(folder); dir && dir !== TRASH_DIR; dir = dirname(dir)) pageFolders.add(dir);
+    for (let dir = dirname(folder); dir && dir !== TRASH_DIR; dir = dirname(dir))
+      pageFolders.set(dir.normalize(), dir);
   }
   // folders holding pages without a note of their own, and empty folders, become pages too
-  const filed = new Set(candidates.map((candidate) => candidate.folder.toLowerCase()));
+  const filed = new Set(candidates.map((candidate) => pathKey(candidate.folder)));
   for (const folder of scan.folders) {
     if (folder.path === TRASH_DIR || isHiddenPath(folder.path)) continue;
     // an attachments folder holds files, even emptied, it only becomes a page if someone keeps notes in it
-    if (isAttachmentFolder(folder.path) && !pageFolders.has(folder.path)) continue;
-    if (!pageFolders.has(folder.path) && !folder.empty) continue;
-    if (filed.has(folder.path.toLowerCase())) continue;
-    filed.add(folder.path.toLowerCase());
+    if (isAttachmentFolder(folder.path) && !pageFolders.has(folder.path.normalize())) continue;
+    if (!pageFolders.has(folder.path.normalize()) && !folder.empty) continue;
+    if (filed.has(pathKey(folder.path))) continue;
+    filed.add(pathKey(folder.path));
     candidates.push({
       key: folder.path,
       folder: folder.path,
@@ -161,9 +178,9 @@ export function loadVault(scan: VaultScan, newId: () => string, now = Date.now()
     });
   }
   // a folder that holds pages but was not listed still needs a page
-  for (const dir of pageFolders) {
-    if (filed.has(dir.toLowerCase())) continue;
-    filed.add(dir.toLowerCase());
+  for (const dir of pageFolders.values()) {
+    if (filed.has(pathKey(dir))) continue;
+    filed.add(pathKey(dir));
     candidates.push({ key: dir, folder: dir, file: null, mtime: now, birthtime: now });
   }
   candidates.sort((a, b) => a.key.localeCompare(b.key));
@@ -171,7 +188,7 @@ export function loadVault(scan: VaultScan, newId: () => string, now = Date.now()
   const usedIds = new Set<PageId>();
   const idOf = new Map<string, PageId>();
   for (const candidate of candidates) {
-    const known = registry.get(candidate.key)?.id;
+    const known = registry.get(candidate.key.normalize())?.id;
     if (known && !usedIds.has(known)) {
       usedIds.add(known);
       idOf.set(candidate.key, known);
@@ -190,7 +207,7 @@ export function loadVault(scan: VaultScan, newId: () => string, now = Date.now()
   const owner = new Map<string, PageId>();
   const rank = (candidate: Candidate) => (candidate.file ? (candidate.file.path.endsWith('.md') ? 0 : 1) : 2);
   for (const candidate of [...candidates].sort((a, b) => rank(a) - rank(b))) {
-    const lower = candidate.folder.toLowerCase();
+    const lower = pathKey(candidate.folder);
     if (!owner.has(lower)) owner.set(lower, idOf.get(candidate.key)!);
   }
 
@@ -204,12 +221,12 @@ export function loadVault(scan: VaultScan, newId: () => string, now = Date.now()
 
   for (const candidate of candidates) {
     const id = idOf.get(candidate.key)!;
-    const entry = registry.get(candidate.key);
+    const entry = registry.get(candidate.key.normalize());
     const parentFolder = dirname(candidate.folder);
     const trashRoot = parentFolder === TRASH_DIR;
     let parentId: PageId | null = null;
     if (trashRoot) parentId = entry?.parent && entry.parent !== id ? entry.parent : null;
-    else if (parentFolder) parentId = owner.get(parentFolder.toLowerCase()) ?? null;
+    else if (parentFolder) parentId = owner.get(pathKey(parentFolder)) ?? null;
     if (parentId === id) parentId = null;
 
     const page = newPageMeta({
@@ -316,8 +333,8 @@ export function loadVault(scan: VaultScan, newId: () => string, now = Date.now()
   const otherNames = new Map<string, string[]>();
   for (const path of scan.others) {
     if (isHiddenPath(path)) continue;
-    otherIndex.set(path.toLowerCase(), path);
-    const name = basename(path).toLowerCase();
+    otherIndex.set(pathKey(path), path);
+    const name = pathKey(basename(path));
     otherNames.set(name, [...(otherNames.get(name) ?? []), path]);
   }
   const resolver = makeResolver(state, layout, sources);
@@ -346,8 +363,7 @@ export function loadVault(scan: VaultScan, newId: () => string, now = Date.now()
   }
 
   const reserved = new Set<string>();
-  for (const folder of scan.folders)
-    if (!filed.has(folder.path.toLowerCase())) reserved.add(folder.path.toLowerCase());
+  for (const folder of scan.folders) if (!filed.has(pathKey(folder.path))) reserved.add(pathKey(folder.path));
 
   return {
     pages: [...pages.values()],
@@ -392,12 +408,12 @@ export function resolveFile(
   if (!decoded) return null;
   const relative = resolveRelative(dir, decoded);
   const hit =
-    (relative !== null ? index.get(relative.toLowerCase()) : undefined) ??
-    index.get(decoded.replace(/^\/+/, '').toLowerCase()) ??
+    (relative !== null ? index.get(pathKey(relative)) : undefined) ??
+    index.get(pathKey(decoded.replace(/^\/+/, ''))) ??
     (decoded.includes('/')
       ? undefined
       : names
-          .get(decoded.toLowerCase())
+          .get(pathKey(decoded))
           ?.slice()
           .sort((a, b) => a.length - b.length)[0]);
   return hit ? { fileId: hit, name: basename(hit), image: isImagePath(hit) } : null;
@@ -429,7 +445,7 @@ export function makeResolver(
     map.set(key, [...(map.get(key) ?? []), id]);
   for (const [id, placement] of layout) {
     if (!state.pages[id]) continue;
-    const lower = placement.folder.toLowerCase();
+    const lower = pathKey(placement.folder);
     if (!paths.has(lower) || placement.file?.endsWith('.md')) paths.set(lower, id);
     add(names, foldText(basename(placement.folder)), id);
   }
@@ -450,7 +466,7 @@ export function makeResolver(
       );
     })[0]!;
   };
-  const byPath = (path: string) => paths.get(path.replace(/^\/+/, '').toLowerCase()) ?? null;
+  const byPath = (path: string) => paths.get(pathKey(path.replace(/^\/+/, ''))) ?? null;
   return {
     byPath,
     resolve(target, fromDir) {
@@ -464,7 +480,7 @@ export function makeResolver(
         const exact = byPath(clean);
         if (exact) return exact;
         // obsidian also accepts a path that ends with the folders it names
-        const suffix = `/${clean.toLowerCase()}`;
+        const suffix = `/${pathKey(clean)}`;
         const tail = [...paths.entries()].filter(([path]) => path.endsWith(suffix)).map(([, id]) => id);
         if (tail.length) return best(tail);
       }

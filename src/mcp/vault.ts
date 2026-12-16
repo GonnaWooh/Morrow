@@ -171,9 +171,9 @@ export class McpVaultManager {
     if (this.state.pages[trimmed]) {
       return this.state.pages[trimmed]!;
     }
-    const lower = trimmed.toLowerCase();
+    const lower = trimmed.normalize().toLowerCase();
     for (const page of livePages(this.state.pages)) {
-      if (page.id.toLowerCase() === lower || displayTitle(page).toLowerCase() === lower) {
+      if (page.id.toLowerCase() === lower || displayTitle(page).normalize().toLowerCase() === lower) {
         return page;
       }
     }

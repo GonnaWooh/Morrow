@@ -600,3 +600,31 @@ describe('changing a file in place', () => {
     await session.close();
   });
 });
+
+it('keeps registry ids and physical spellings across normalized folder and file names', async () => {
+  const dir = '한글'.normalize('NFD');
+  const file = dir + '/자료.md'.normalize('NFD');
+  const vault = new MemoryVault({
+    '한글.md': '[[한글/자료]]',
+    [file]: '![[그림.png]]',
+    [dir + '/그림.png'.normalize('NFD')]: 'png',
+    '.morrow/workspace.json': JSON.stringify({
+      pages: { '한글.md': { id: 'parent' }, '한글/자료.md': { id: 'child' } },
+    }),
+  });
+  const before = vault.paths();
+  const session = await open(vault);
+  expect(session.getState().pages.child!.parentId).toBe('parent');
+  expect(JSON.stringify(session.getState().docs.parent)).toContain('"id":"child"');
+  expect(JSON.stringify(session.getState().docs.child)).toContain('그림.png'.normalize('NFD'));
+  await run(session, { type: 'page.setDoc', id: 'child', doc: doc('updated'), now: Date.now() });
+  expect(vault.text(file)).toContain('updated');
+  expect(vault.paths()).toEqual(before);
+  expect(JSON.parse(vault.text('.morrow/workspace.json')!).pages['한글/자료.md'].id).toBe('child');
+});
+
+it('rejects two distinct files with equivalent Unicode names before writing', async () => {
+  const vault = new MemoryVault({ '한글.md': 'a', ['한글.md'.normalize('NFD')]: 'b' });
+  await expect(open(vault)).rejects.toThrow(/equivalent names/);
+  expect(vault.files.size).toBe(2);
+});

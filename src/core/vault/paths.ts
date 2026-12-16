@@ -1,5 +1,10 @@
 // vault paths are always relative to the vault folder and use forward slashes
 
+// compare canonically equivalent names without changing the spelling used for disk access
+export function pathKey(path: string): string {
+  return path.normalize().toLowerCase();
+}
+
 export const TRASH_DIR = '.trash';
 export const MORROW_DIR = '.morrow';
 export const ATTACHMENTS_DIR = 'attachments';
@@ -77,13 +82,18 @@ export function relativePath(fromDir: string, to: string): string {
   const from = fromDir ? fromDir.split('/') : [];
   const target = to.split('/');
   let common = 0;
-  while (common < from.length && common < target.length - 1 && from[common] === target[common]) common++;
+  while (
+    common < from.length &&
+    common < target.length - 1 &&
+    from[common]!.normalize() === target[common]!.normalize()
+  )
+    common++;
   return [...Array<string>(from.length - common).fill('..'), ...target.slice(common)].join('/');
 }
 
 // a title turned into a name every common file system accepts
 export function safeFileName(title: string, maxLength = 60): string {
-  const printable = [...title].map((char) => (char.charCodeAt(0) < 32 ? ' ' : char)).join('');
+  const printable = [...title.normalize()].map((char) => (char.charCodeAt(0) < 32 ? ' ' : char)).join('');
   const cleaned = printable
     .replace(/[<>:"/\\|?*#^[\]]/g, ' ')
     .replace(/\s+/g, ' ')
