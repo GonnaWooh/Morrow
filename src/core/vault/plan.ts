@@ -1,7 +1,7 @@
 // turns a change of layout into file operations the desktop shell carries out in order
 import type { PageId } from '../model';
 import type { Layout, Placement } from './layout';
-import { basename, dirname, joinPath } from './paths';
+import { pathKey, basename, dirname, joinPath } from './paths';
 
 export type VaultOp =
   // expect is the text the file must still have, null when it must not exist yet, absent to skip the check
@@ -29,12 +29,12 @@ export function planMoves(previous: Layout, next: Layout): VaultOp[] {
   for (const [id, placement] of previous) current.set(id, { ...placement });
   const owner = new Map<string, PageId>();
   const claim = (placement: Placement, id: PageId) => {
-    owner.set(placement.folder.toLowerCase(), id);
-    if (placement.file) owner.set(placement.file.toLowerCase(), id);
+    owner.set(pathKey(placement.folder), id);
+    if (placement.file) owner.set(pathKey(placement.file), id);
   };
   const release = (placement: Placement) => {
-    owner.delete(placement.folder.toLowerCase());
-    if (placement.file) owner.delete(placement.file.toLowerCase());
+    owner.delete(pathKey(placement.folder));
+    if (placement.file) owner.delete(pathKey(placement.file));
   };
   for (const [id, placement] of current) claim(placement, id);
 
@@ -69,11 +69,11 @@ export function planMoves(previous: Layout, next: Layout): VaultOp[] {
 
   // something else sits where this page is going, it steps aside to a hidden name until its own turn
   const makeRoom = (path: string, id: PageId) => {
-    const other = owner.get(path.toLowerCase());
+    const other = owner.get(pathKey(path));
     if (other === undefined || other === id) return;
     const placement = current.get(other)!;
     const temp = joinPath(dirname(placement.folder), `.morrow-move-${other}-${basename(placement.folder)}`);
-    const ext = placement.file ? placement.file.slice(placement.folder.length) : '';
+    const ext = placement.file ? placement.file.slice(placement.file.lastIndexOf('.')) : '';
     moveFolder(other, placement, temp);
     if (placement.file) moveFile(other, placement, `${temp}${ext}`);
   };
@@ -124,15 +124,18 @@ export type FolderMoves = ReadonlyArray<readonly [string, string]>;
 export function movedPath(moves: FolderMoves, path: string): string {
   let current = path;
   for (let step = 0; step < 16; step++) {
-    const lower = current.toLowerCase();
+    const lower = pathKey(current);
     let best: readonly [string, string] | null = null;
     for (const move of moves) {
-      const from = move[0].toLowerCase();
-      if ((lower === from || lower.startsWith(`${from}/`)) && (!best || move[0].length > best[0].length))
+      const from = pathKey(move[0]);
+      if (
+        (lower === from || lower.startsWith(`${from}/`)) &&
+        (!best || from.length > pathKey(best[0]).length)
+      )
         best = move;
     }
     if (!best) break;
-    const next = best[1] + current.slice(best[0].length);
+    const next = [best[1], ...current.split('/').slice(best[0].split('/').length)].join('/');
     if (next === current) break;
     current = next;
   }
@@ -142,9 +145,9 @@ export function movedPath(moves: FolderMoves, path: string): string {
 // the moves with one more folder renamed. moves into that folder now lead to its new place, and a move
 // back cancels the one it undoes, so following them never goes round in a circle
 export function withFolderMove(moves: FolderMoves, from: string, to: string): FolderMoves {
-  const lower = from.toLowerCase();
+  const lower = pathKey(from);
   const next = moves
-    .filter(([earlier]) => earlier.toLowerCase() !== lower)
+    .filter(([earlier]) => pathKey(earlier) !== lower)
     .map(([earlier, now]) => [earlier, movedPath([[from, to]], now)] as const)
     .filter(([earlier, now]) => earlier !== now);
   return [...next, [from, to]];

@@ -120,3 +120,11 @@ views:
     expect(display({ date: Date.parse('2026-01-05T00:00:00') })).toBe('2026-01-05');
   });
 });
+
+it('matches composed folder filters on a decomposed file system', () => {
+  const { state } = vault();
+  const [view] = runBase('filters: file.inFolder("자료")\nviews: [{type: table}]', state, {
+    pathOf: (id) => '자료/'.normalize('NFD') + id + '.md',
+  });
+  expect(view!.rows.length).toBe(Object.keys(state.pages).length);
+});

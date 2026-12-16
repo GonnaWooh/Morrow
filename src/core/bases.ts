@@ -407,7 +407,7 @@ interface Scope {
 
 function fileField(scope: Scope, name: string): Value {
   const { note } = scope;
-  const path = note.path;
+  const path = note.path.normalize();
   const slash = path.lastIndexOf('/');
   const file = slash >= 0 ? path.slice(slash + 1) : path;
   const dot = file.lastIndexOf('.');
@@ -469,7 +469,9 @@ function fileMethod(scope: Scope, name: string, args: Value[]): Value {
         note.tags().some((tag) => tagMatches(tag, display(wanted).replace(/^#/, ''))),
       );
     case 'inFolder': {
-      const folder = display(args[0] ?? '').replace(/^\/+|\/+$/g, '');
+      const folder = display(args[0] ?? '')
+        .normalize()
+        .replace(/^\/+|\/+$/g, '');
       const own = fileField(scope, 'folder') as string;
       return folder === '' || own === folder || own.startsWith(`${folder}/`);
     }
@@ -713,8 +715,9 @@ export function runBase(source: string, state: WorkspaceState, context: BaseCont
   const definition = readDefinition(source);
   const now = context.now ?? Date.now();
   const byTitle = new Map<string, PageId>();
-  for (const page of Object.values(state.pages)) byTitle.set(displayTitle(page).toLowerCase(), page.id);
-  const findPage = (reference: string) => byTitle.get(reference.toLowerCase()) ?? null;
+  for (const page of Object.values(state.pages))
+    byTitle.set(displayTitle(page).normalize().toLowerCase(), page.id);
+  const findPage = (reference: string) => byTitle.get(reference.normalize().toLowerCase()) ?? null;
   const notes = Object.values(state.pages)
     .filter(
       (page) => page.kind !== 'database' && !page.encrypted && !isEffectivelyTrashed(state.pages, page.id),

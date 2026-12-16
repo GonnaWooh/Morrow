@@ -43,6 +43,7 @@ import {
 import type { PageSource } from '../core/vault/pageFile';
 import { splitFrontmatter } from '../core/vault/frontmatter';
 import {
+  pathKey,
   ATTACHMENTS_DIR,
   basename,
   dirname,
@@ -333,10 +334,10 @@ export class VaultRepository implements WorkspaceRepository {
       ops.push({ op: 'write', path: RECENT_PATH, text: registry.recent });
     // the shell only removes empty folders, a folder page keeps its folder because the folder is the page
     const folderPages = new Set(
-      [...next.values()].filter((p) => p.file === null).map((p) => p.folder.toLowerCase()),
+      [...next.values()].filter((p) => p.file === null).map((p) => pathKey(p.folder)),
     );
     for (const folder of [...emptied].sort((a, b) => b.length - a.length)) {
-      if (!folderPages.has(folder.toLowerCase())) ops.push({ op: 'rmdir', path: folder });
+      if (!folderPages.has(pathKey(folder))) ops.push({ op: 'rmdir', path: folder });
     }
 
     await this.run(ops, next);
@@ -441,7 +442,7 @@ export class VaultRepository implements WorkspaceRepository {
   // carries out the operations and keeps track of what reached the disk, even when something fails halfway
   private async run(ops: VaultOp[], next: Map<PageId, Placement>): Promise<void> {
     const started = Date.now();
-    for (const op of ops) if (op.op === 'write') this.wroteAt.set(op.path.toLowerCase(), started);
+    for (const op of ops) if (op.op === 'write') this.wroteAt.set(pathKey(op.path), started);
     this.saving++;
     try {
       await this.runOps(ops, next);
@@ -550,7 +551,7 @@ export class VaultRepository implements WorkspaceRepository {
         if (page.parentId) entry.parent = page.parentId;
       }
       if (page.icon && (page.kind === 'canvas' || placement.file === null)) entry.icon = page.icon;
-      pages[placement.file ?? placement.folder] = entry;
+      pages[(placement.file ?? placement.folder).normalize()] = entry;
       if (page.lastOpenedAt !== null) opened.push([id, page.lastOpenedAt]);
     }
     opened.sort((a, b) => b[1] - a[1]);
@@ -895,8 +896,7 @@ export class VaultRepository implements WorkspaceRepository {
     if (pageChanges.length === 0) return null;
 
     const byFile = new Map<string, PageId>();
-    for (const [id, placement] of this.layout)
-      if (placement.file) byFile.set(placement.file.toLowerCase(), id);
+    for (const [id, placement] of this.layout) if (placement.file) byFile.set(pathKey(placement.file), id);
     const layout = new Map(this.layout);
     const pages = new Map<PageId, PageMeta>();
     const docs: Record<PageId, DocNode> = {};
@@ -913,9 +913,9 @@ export class VaultRepository implements WorkspaceRepository {
     const written = pageChanges.filter((change) => change.text !== null && !change.dir);
     const moves = new Map<string, PageId>();
     for (const change of deleted) {
-      const lower = change.path.toLowerCase();
+      const lower = pathKey(change.path);
       const inside = (path: string) => {
-        const candidate = path.toLowerCase();
+        const candidate = pathKey(path);
         return candidate === lower || candidate.startsWith(`${lower}/`);
       };
       // a page's note sits beside its subpage folder, so the folder going away only removes what was in it
@@ -929,7 +929,7 @@ export class VaultRepository implements WorkspaceRepository {
             ? written.find(
                 (candidate) =>
                   candidate.text === text &&
-                  !byFile.has(candidate.path.toLowerCase()) &&
+                  !byFile.has(pathKey(candidate.path)) &&
                   !moves.has(candidate.path),
               )
             : undefined;
@@ -949,9 +949,9 @@ export class VaultRepository implements WorkspaceRepository {
     }
 
     const ownerOf = (folder: string): PageId | null => {
-      const lower = folder.toLowerCase();
+      const lower = pathKey(folder);
       for (const [id, placement] of layout)
-        if (placement.folder.toLowerCase() === lower && !removed.has(id)) return id;
+        if (pathKey(placement.folder) === lower && !removed.has(id)) return id;
       return null;
     };
     const ensureFolder = (folder: string): PageId | null => {
@@ -979,9 +979,9 @@ export class VaultRepository implements WorkspaceRepository {
 
     for (const change of written) {
       const text = change.text!;
-      const ours = this.wroteAt.get(change.path.toLowerCase());
+      const ours = this.wroteAt.get(pathKey(change.path));
       if (ours !== undefined && change.mtime > 0 && change.mtime < ours) continue;
-      const known = byFile.get(change.path.toLowerCase()) ?? moves.get(change.path);
+      const known = byFile.get(pathKey(change.path)) ?? moves.get(change.path);
       const reread = again.has(change.path);
       if (known !== undefined && text === this.texts.get(known) && !moves.has(change.path) && !reread)
         continue;
@@ -1066,13 +1066,13 @@ export class VaultRepository implements WorkspaceRepository {
     if (paths.length === 0) return found;
     const names = new Set<string>();
     for (const path of paths) {
-      const name = basename(path).toLowerCase();
+      const name = pathKey(basename(path));
       names.add(name);
       names.add(encodeURIComponent(name).toLowerCase());
     }
     for (const [id, text] of this.texts) {
       if (!isPageFile(this.layout.get(id)?.file ?? '') || isEncryptedText(text)) continue;
-      const lower = text.toLowerCase();
+      const lower = text.normalize().toLowerCase();
       for (const name of names)
         if (lower.includes(name)) {
           found.set(id, text);
@@ -1147,10 +1147,10 @@ export class VaultRepository implements WorkspaceRepository {
       );
       if (added) database = { ...parent, database: copy };
     }
-    const index = new Map([...this.others].map((other) => [other.toLowerCase(), other]));
+    const index = new Map([...this.others].map((other) => [pathKey(other), other]));
     const names = new Map<string, string[]>();
     for (const other of this.others)
-      names.set(basename(other).toLowerCase(), [...(names.get(basename(other).toLowerCase()) ?? []), other]);
+      names.set(pathKey(basename(other)), [...(names.get(pathKey(basename(other))) ?? []), other]);
     const dir = dirname(path);
     const doc = markdownToDoc(
       read.body,

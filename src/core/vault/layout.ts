@@ -2,7 +2,7 @@
 import { displayTitle } from '../model';
 import type { PageId, PageMeta, WorkspaceState } from '../model';
 import { compareSiblings, effectiveParent } from '../tree';
-import { basename, isInTrash, joinPath, safeFileName, TRASH_DIR } from './paths';
+import { pathKey, basename, isInTrash, joinPath, safeFileName, TRASH_DIR } from './paths';
 
 export interface Placement {
   // the page's own file, null for a folder that has no note of its own
@@ -68,13 +68,19 @@ export function placePages(
       taken = new Set();
       used.set(dir, taken);
     }
-    const isFree = (name: string) =>
-      !taken.has(name.toLowerCase()) && !reserved.has(joinPath(dir, name).toLowerCase());
+    const isFree = (name: string) => !taken.has(pathKey(name)) && !reserved.has(pathKey(joinPath(dir, name)));
     const place = (page: PageMeta, name: string) => {
-      taken.add(name.toLowerCase());
-      const folder = joinPath(dir, name);
+      taken.add(pathKey(name));
+      const joined = joinPath(dir, name);
+      const before = previous.get(page.id);
+      const folder = before?.folder.normalize() === joined.normalize() ? before.folder : joined;
+      const file = folder + pageExtension(page);
       result.set(page.id, {
-        file: folderOnly.has(page.id) ? null : `${folder}${pageExtension(page)}`,
+        file: folderOnly.has(page.id)
+          ? null
+          : before?.file?.normalize() === file.normalize()
+            ? before.file
+            : file,
         folder,
       });
     };
@@ -86,9 +92,9 @@ export function placePages(
       const fits =
         name !== null &&
         before !== undefined &&
-        joinPath(dir, name) === before.folder &&
-        (name.toLowerCase() === wanted.toLowerCase() ||
-          new RegExp(`^${escapeRegExp(wanted)} \\d+$`, 'i').test(name));
+        joinPath(dir, name).normalize() === before.folder.normalize() &&
+        (pathKey(name) === pathKey(wanted) ||
+          new RegExp(`^${escapeRegExp(wanted)} \\d+$`, 'i').test(name.normalize()));
       if (fits && isFree(name)) place(page, name);
       else later.push(page);
     }
@@ -114,13 +120,13 @@ export function linkTargets(layout: Layout): Map<PageId, string> {
   const counts = new Map<string, number>();
   for (const placement of layout.values()) {
     if (isInTrash(placement.folder)) continue;
-    const name = basename(placement.folder).toLowerCase();
+    const name = pathKey(basename(placement.folder));
     counts.set(name, (counts.get(name) ?? 0) + 1);
   }
   const targets = new Map<PageId, string>();
   for (const [id, placement] of layout) {
     const name = basename(placement.folder);
-    const shared = !isInTrash(placement.folder) && (counts.get(name.toLowerCase()) ?? 0) > 1;
+    const shared = !isInTrash(placement.folder) && (counts.get(pathKey(name)) ?? 0) > 1;
     // obsidian names canvases with their extension
     const suffix = placement.file?.endsWith('.canvas') ? '.canvas' : '';
     targets.set(id, (shared ? placement.folder : name) + suffix);
