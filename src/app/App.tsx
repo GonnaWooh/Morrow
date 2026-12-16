@@ -48,7 +48,7 @@ import type { PaneId } from './tabs';
 import { flushPlaces } from './readingPlace';
 import { clearPropertyHistory, getSession, getState } from './workspace';
 
-const AUTO_BACKUP_MS = 10 * 60 * 1000;
+import { scheduleBackups } from './backupTimer';
 
 // the assistant is only loaded for people who turned it on
 const AssistantPanel = lazy(() =>
@@ -290,16 +290,14 @@ function useLifecycle() {
         ),
       );
     }
-    const first = desktop ? setTimeout(() => void writeAutoBackup(), 30_000) : null;
-    const timer = desktop ? setInterval(() => void writeAutoBackup(), AUTO_BACKUP_MS) : null;
+    const stopBackups = desktop ? scheduleBackups(document, () => void writeAutoBackup()) : null;
     return () => {
       window.removeEventListener('beforeunload', onBeforeUnload);
       document.removeEventListener('visibilitychange', onVisibility);
       unsubscribe?.();
       stopSync();
       stopUpdates();
-      if (first) clearTimeout(first);
-      if (timer) clearInterval(timer);
+      stopBackups?.();
     };
   }, []);
 }
