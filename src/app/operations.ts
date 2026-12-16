@@ -1165,20 +1165,44 @@ export async function restoreVersion(snapshot: Snapshot): Promise<boolean> {
   return true;
 }
 
-let lastAutoBackup = 0;
+// immutable state identifies a snapshot even when two edits share a timestamp or a page was deleted
+const autoBackups = new WeakMap<ReturnType<typeof getState>, Promise<void>>();
 
 // desktop only, keeps rolling json copies next to the app data
 export async function writeAutoBackup(force = false): Promise<void> {
-  if (!desktop) return;
-  const state = getState();
-  const latest = Math.max(0, ...Object.values(state.pages).map((page) => page.updatedAt));
-  if (!force && latest <= lastAutoBackup) return;
-  try {
-    // files in a vault are already on disk as they are, automatic backups only need the pages
-    const result = await desktop.writeAutoBackup(await backupJson(getSession().location === null));
-    if (result.ok) lastAutoBackup = latest;
-    else toast(t('toasts.autoBackupFailed', { error: result.error }), { tone: 'error' });
-  } catch (error) {
+  const bridge = desktop;
+  if (!bridge) return;
+  const session = getSession();
+  const failed = (error: unknown) => {
     toast(t('toasts.autoBackupFailed', { error: message(error) }), { tone: 'error' });
+  };
+  try {
+    commitEditors();
+    await session.flush();
+  } catch (error) {
+    return failed(error);
   }
+  if (getSession() !== session) return;
+  const state = session.getState();
+  if (!force && !Object.keys(state.pages).length) return;
+  const existing = autoBackups.get(state);
+  if (!force && existing) return existing;
+
+  // closing with newer edits must not wait behind an earlier snapshot
+  const save = async () => {
+    const files = await backupFiles(session.location === null);
+    if (getSession() !== session || session.getState() !== state) {
+      autoBackups.delete(state);
+      return;
+    }
+    const json = JSON.stringify(createBackup(state, new Date(), files));
+    const result = await bridge.writeAutoBackup(json);
+    if (!result.ok) throw new Error(result.error);
+  };
+  const writing = save().catch((error: unknown) => {
+    autoBackups.delete(state);
+    failed(error);
+  });
+  autoBackups.set(state, writing);
+  return writing;
 }
