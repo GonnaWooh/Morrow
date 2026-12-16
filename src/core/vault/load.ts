@@ -22,6 +22,7 @@ import {
   isImagePath,
   isInTrash,
   isPageFile,
+  relativePath,
   resolveRelative,
   stripExtension,
   TRASH_DIR,
@@ -386,6 +387,16 @@ export function parseOptions(
 ): ParseOptions {
   return {
     resolvePage: (target) => resolver.resolve(target, dir),
+    resolveFileLink: (target) => {
+      const decoded = safeDecode(target);
+      if (/^(?:[a-z][a-z0-9+.-]*:|[~/])|[\\?#]/i.test(decoded) || resolveRelative(dir, decoded) === null)
+        return null;
+      const file = resolveFileHref?.(target);
+      if (!file || /\.(md|canvas)$/i.test(file.fileId)) return null;
+      // make even a bare file name unambiguously local in the editor
+      const href = relativePath(dir, file.fileId).split('/').map(encodeURIComponent).join('/');
+      return href.startsWith('../') ? href : './' + href;
+    },
     resolveLink: (href) => {
       if (/^[a-z][a-z0-9+.-]*:/i.test(href) || href.startsWith('#')) return null;
       const decoded = safeDecode(href.split('#')[0]!);
