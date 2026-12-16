@@ -2,6 +2,7 @@ import { KNOWN_MARK_TYPES, KNOWN_NODE_TYPES, MAX_DOC_DEPTH, MAX_DOC_NODES } from
 import type { DocNode } from './model';
 import { fail, ok } from './result';
 import type { Result } from './result';
+import { wikiFileOf } from './vault/wikiFile';
 
 // checks structure and size only, unknown node types are allowed and preserved
 export function validateDoc(value: unknown): Result<DocNode> {
@@ -116,6 +117,18 @@ export function isRecord(value: unknown): value is Record<string, unknown> {
 
 export function cloneDoc(doc: DocNode): DocNode {
   return JSON.parse(JSON.stringify(doc)) as DocNode;
+}
+
+// Non-embedded links count as references for moves and cleanup, but are not embedded media.
+export function linkedFileIds(doc: DocNode): string[] {
+  const ids = new Set<string>();
+  walk(doc, (node) => {
+    for (const mark of node.marks ?? []) {
+      const file = mark.type === 'link' && wikiFileOf(mark.attrs);
+      if (file) ids.add(file.fileId);
+    }
+  });
+  return [...ids];
 }
 
 // every stored file a document points at, through images and attachments

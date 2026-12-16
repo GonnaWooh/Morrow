@@ -11,7 +11,7 @@ import {
   findJournal,
   JOURNAL_TITLE,
 } from '../core/daily';
-import { fileIdsInDoc, remapFileIds } from '../core/doc';
+import { fileIdsInDoc, linkedFileIds, remapFileIds } from '../core/doc';
 import { parseCsv, planArchiveImport } from '../core/importer';
 import type { ArchiveEntry } from '../core/importer';
 import { canvasDoc, emptyCanvas } from '../core/canvas';
@@ -628,6 +628,7 @@ async function usedFileIds(): Promise<Set<FileId>> {
   const used = new Set([...referencedFileIds(getState())].map((id) => session.currentFileId(id)));
   for (const snapshot of await session.allSnapshots()) {
     for (const id of fileIdsInDoc(snapshot.doc)) used.add(session.currentFileId(id));
+    for (const id of linkedFileIds(snapshot.doc)) used.add(session.currentFileId(id));
   }
   return used;
 }

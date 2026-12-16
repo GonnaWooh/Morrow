@@ -2,7 +2,7 @@
 import { canvasDoc, canvasFromDoc, readCanvas, writeCanvas } from '../core/canvas';
 import { decryptPage, encryptPage, isEncryptedText, newPageKey } from '../core/crypto';
 import type { PageKey } from '../core/crypto';
-import { fileIdsInDoc, isDocEmpty, isRecord, validateDoc, walk } from '../core/doc';
+import { fileIdsInDoc, linkedFileIds, isDocEmpty, isRecord, validateDoc, walk } from '../core/doc';
 import { snapshotsToPrune } from '../core/history';
 import { parseWikiLink } from '../core/markdown/parse';
 import { docToMarkdown } from '../core/markdown/serialize';
@@ -385,14 +385,18 @@ export class VaultRepository implements WorkspaceRepository {
     const doc = state.docs[id] ?? emptyDoc();
     const dir = dirname(placement.file!);
     let source = this.sources.get(id) ?? null;
-    // the note's own words are kept as they are unless a link to a picture or file in them would now lead
-    // somewhere else, because the note moved away from it or it moved away from the note. a note moved
-    // along with the folder of pictures beside it keeps every link as it was
+    // Media paths are relative. A wiki link can also include the vault folder name, so
+    // check for folder renames even if the note and file move together.
     const dirBefore = before?.file ? dirname(before.file) : dir;
-    const linksChange = fileRefsOf(doc, null, false).some(
-      (fileId) => relativePath(dirBefore, fileWas(fileId)) !== relativePath(dir, fileAt(fileId)),
-    );
-    if (source && source.body !== null && (edited || linksChange)) {
+    if (
+      source &&
+      source.body !== null &&
+      (edited ||
+        fileIdsInDoc(doc).some(
+          (id) => relativePath(dirBefore, fileWas(id)) !== relativePath(dir, fileAt(id)),
+        ) ||
+        linkedFileIds(doc).some((id) => dir !== dirBefore || fileWas(id) !== fileAt(id)))
+    ) {
       source = { ...source, body: null };
       this.sources.set(id, source);
     }
@@ -412,8 +416,12 @@ export class VaultRepository implements WorkspaceRepository {
       body = docToMarkdown(doc, {
         linkTarget: (pageId) => targets.get(pageId) ?? null,
         titleOf: (pageId) => (state.pages[pageId] ? displayTitle(state.pages[pageId]) : null),
-        filePath: (fileId) =>
-          fileId.includes('/') || fileId.includes('.') ? relativePath(dir, fileAt(fileId)) : null,
+        filePath: (fileId, wiki) => {
+          const path = fileAt(fileId);
+          // Keep the original spelling, including an encoded name or a vault-relative target.
+          if (wiki && path === fileId && wiki.dir === dir) return null;
+          return wiki || fileId.includes('/') || fileId.includes('.') ? relativePath(dir, path) : null;
+        },
       });
     }
     const parent = page.parentId ? state.pages[page.parentId] : undefined;
@@ -1187,7 +1195,7 @@ function fileRefsOf(doc: DocNode | undefined, cover: string | null, canvas: bool
     for (const node of canvasFromDoc(doc).nodes) if (node.type === 'file') refs.push(node.file);
     return refs;
   }
-  return [...refs, ...fileIdsInDoc(doc).filter(Boolean)];
+  return [...refs, ...fileIdsInDoc(doc).filter(Boolean), ...linkedFileIds(doc)];
 }
 
 // rewrites [[links]] in a file morrow has not otherwise touched, outside code

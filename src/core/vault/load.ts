@@ -9,6 +9,7 @@ import type { DocNode, PageId, PageMeta, WorkspaceState } from '../model';
 import { foldText } from '../search';
 import { compareSiblings } from '../tree';
 import type { Layout, Placement } from './layout';
+import { validWikiFileId, wikiFileHref } from './wikiFile';
 import { readPageText, takeProperties } from './pageFile';
 import type { PageSource } from './pageFile';
 import { impliedTitle } from './pageFile';
@@ -21,7 +22,6 @@ import {
   isImagePath,
   isInTrash,
   isPageFile,
-  relativePath,
   resolveRelative,
   stripExtension,
   TRASH_DIR,
@@ -373,13 +373,10 @@ export function parseOptions(
     resolvePage: (target) => resolver.resolve(target, dir),
     resolveFileLink: (target) => {
       const decoded = safeDecode(target);
-      if (/^(?:[a-z][a-z0-9+.-]*:|[~/])|[\\?#]/i.test(decoded) || resolveRelative(dir, decoded) === null)
-        return null;
+      if (/^[~/]|[\\:?#]/.test(decoded) || resolveRelative(dir, decoded) === null) return null;
       const file = resolveFileHref?.(target);
-      if (!file || /\.(md|canvas)$/i.test(file.fileId)) return null;
-      // make even a bare file name unambiguously local in the editor
-      const href = relativePath(dir, file.fileId).split('/').map(encodeURIComponent).join('/');
-      return href.startsWith('../') ? href : './' + href;
+      if (!file || !validWikiFileId(file.fileId)) return null;
+      return { dir, fileId: file.fileId, href: wikiFileHref(dir, file.fileId) };
     },
     resolveLink: (href) => {
       if (/^[a-z][a-z0-9+.-]*:/i.test(href) || href.startsWith('#')) return null;

@@ -29,7 +29,7 @@ export interface ParseOptions {
   // resolves image and file paths, and ![[embeds]], to stored files
   resolveFile?: (href: string) => { fileId: string; name: string; image: boolean } | null;
   // the local href of a non-embedded wiki attachment, relative to the note
-  resolveFileLink?: (target: string) => string | null;
+  resolveFileLink?: (target: string) => { href: string; fileId: string; dir: string } | null;
   // links to pages that do not exist yet stay live and create the page when followed, on by default
   keepUnresolved?: boolean;
 }
@@ -893,13 +893,22 @@ function wikiNode(link: WikiLink, markup: string, options: ParseOptions, marks: 
     return [{ type: 'dateMention', attrs: { date: link.target } }];
   const id = link.target ? (options.resolvePage?.(link.target) ?? null) : null;
   if (!id && !link.embed && link.anchor === null) {
-    const href = options.resolveFileLink?.(link.target);
-    if (href)
+    const file = options.resolveFileLink?.(link.target);
+    if (file)
       return [
         {
           type: 'text',
           text: link.alias || link.target.split('/').pop() || link.target,
-          marks: [...marks, { type: 'link', attrs: { href } }],
+          marks: [
+            ...marks,
+            {
+              type: 'link',
+              attrs: {
+                href: file.href,
+                wikiFile: { ...file, target: link.target, alias: link.alias },
+              },
+            },
+          ],
         },
       ];
   }
@@ -945,6 +954,7 @@ function sameMarks(a: DocMark[] = [], b: DocMark[] = []): boolean {
         mark.type === b[i]!.type &&
         mark.attrs?.href === b[i]!.attrs?.href &&
         mark.attrs?.color === b[i]!.attrs?.color &&
+        mark.attrs?.wikiFile === b[i]!.attrs?.wikiFile &&
         mark.attrs?.fileRef === b[i]!.attrs?.fileRef,
     )
   );

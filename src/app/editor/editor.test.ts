@@ -810,3 +810,18 @@ describe('a repeating task ticked in the page', () => {
     expect(items[1]).toEqual({ checked: true, date: '2026-11-20' });
   });
 });
+
+it('keeps a wiki attachment through editor changes and respects an edited destination', async () => {
+  const { markdownToDoc } = await import('../../core/markdown/parse');
+  const { docToMarkdown } = await import('../../core/markdown/serialize');
+  const target = make(
+    markdownToDoc('[[own.pdf|paper]]\n', {
+      resolveFileLink: () => ({ href: './own.pdf', dir: 'folder', fileId: 'folder/own.pdf' }),
+    }),
+  );
+  target.commands.setTextSelection(2);
+  type(target, 'x');
+  expect(docToMarkdown(json(target))).toBe('[[own.pdf|pxaper]]\n');
+  target.chain().extendMarkRange('link').setLink({ href: 'https://example.org' }).run();
+  expect(docToMarkdown(json(target))).toBe('[pxaper](https://example.org)\n');
+});

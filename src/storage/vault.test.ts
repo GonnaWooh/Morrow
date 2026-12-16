@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import { canvasFromDoc } from '../core/canvas';
 import type { Command } from '../core/commands';
+import { fileIdsInDoc } from '../core/doc';
+import { referencedFileIds } from '../core/portability';
 import type { DocNode, PageId } from '../core/model';
 import { sampleCommands } from '../core/sample';
 import { MemoryVault } from './memoryVault';
@@ -597,4 +599,156 @@ it('resolves wiki attachments as local links without turning them into embeds', 
   ]);
   expect(nodes.filter((n) => n.type === 'pageLink' && !n.attrs?.id)).toHaveLength(4);
   expect(nodes.some((n) => n.attrs?.id === idOf(session, 'Here'))).toBe(true);
+});
+
+describe('Wiki attachment links after saving', () => {
+  async function appendParagraph(session: WorkspaceSession, id: PageId) {
+    const original = session.getState().docs[id]!;
+    const edited = { ...original, content: [...original.content!, ...doc('More text').content!] };
+    await run(session, { type: 'page.setDoc', id, doc: edited, now: Date.now() });
+  }
+
+  it('keeps a standalone aliased link inline after an unrelated edit and reopen', async () => {
+    const vault = new MemoryVault({
+      'folder/Note.md': '[[own.pdf|local]]\n',
+      'folder/own.pdf': 'pdf',
+    });
+    const session = await open(vault);
+    const id = idOf(session, 'Note');
+    await appendParagraph(session, id);
+    await session.close();
+    const reopened = await open(vault);
+    const first = reopened.getState().docs[id]!.content![0]!;
+    await reopened.close();
+    expect(first.type).toBe('paragraph');
+    const inline = first.content![0]!;
+    expect(inline.text ?? inline.attrs?.alias).toBe('local');
+    expect(inline.marks?.find((mark) => mark.type === 'link')?.attrs?.href ?? inline.attrs?.target).toMatch(
+      /^(?:\.\/)?own\.pdf$/,
+    );
+  });
+
+  it('keeps the attachment target when a note moves to the vault root', async () => {
+    const vault = new MemoryVault({
+      'folder/Note.md': 'See [[other/own.pdf|local]]\n',
+      'other/own.pdf': 'pdf',
+    });
+    const session = await open(vault);
+    const id = idOf(session, 'Note');
+    await appendParagraph(session, id);
+    expect(vault.text('folder/Note.md')).toContain('[[other/own.pdf|local]]');
+    await run(session, { type: 'page.move', id, parentId: null });
+    await session.close();
+    // Accept either a preserved wiki link or a Markdown link relative to the new location.
+    expect(vault.text('Note.md')).toMatch(
+      /\[\[other\/own\.pdf\|local\]\]|\[local\]\((?:\.\/)?other\/own\.pdf\)/,
+    );
+  });
+
+  it('keeps each alias and the original file when the destination has a namesake', async () => {
+    const vault = new MemoryVault({
+      'source/Note.md': '[[own.pdf|first]][[own.pdf|second]]\n',
+      'source/own.pdf': 'first file',
+      'destination/own.pdf': 'second file',
+      'destination/Other.md': 'other',
+    });
+    const session = await open(vault);
+    const id = idOf(session, 'Note');
+    await run(session, { type: 'page.move', id, parentId: idOf(session, 'destination') });
+    await appendParagraph(session, id);
+    await session.close();
+    const reopened = await open(vault);
+    const links = reopened.getState().docs[id]!.content![0]!.content!;
+    await reopened.close();
+    expect(links.map((n) => [n.text, n.marks?.[0]?.attrs?.href])).toEqual([
+      ['first', '../source/own.pdf'],
+      ['second', '../source/own.pdf'],
+    ]);
+  });
+
+  it('qualifies a bare name when moving beside a different copy of the file', async () => {
+    const vault = new MemoryVault({
+      'old/Note.md': '[[report.pdf|report]]\n',
+      'report.pdf': 'original',
+      'new/report.pdf': 'different',
+      'new/Other.md': 'other',
+    });
+    const session = await open(vault);
+    const id = idOf(session, 'Note');
+    await run(session, { type: 'page.move', id, parentId: idOf(session, 'new') });
+    await session.close();
+    const reopened = await open(vault);
+    const link = reopened.getState().docs[id]!.content![0]!.content![0]!;
+    await reopened.close();
+    expect(link.marks?.[0]?.attrs?.href).toBe('../report.pdf');
+  });
+
+  it('follows a folder rename from inside and outside it, without confusing pages with files', async () => {
+    const vault = new MemoryVault({
+      'Recipes/Note.md': '[[Recipes/My File.pdf|paper]]\n',
+      'Recipes/My File.pdf': 'file',
+      'Index.md': '[[Recipes/My File.pdf|paper]] [[Page.pdf|note]] [[Page#section|here]]\n',
+      'Page.pdf.md': 'note',
+      'Page.pdf': 'file',
+      'Page.md': 'note with headings',
+    });
+    const session = await open(vault);
+    const id = idOf(session, 'Note');
+    const index = idOf(session, 'Index');
+    await run(session, { type: 'page.rename', id: idOf(session, 'Recipes'), title: 'Cooking', now: 5 });
+    await appendParagraph(session, index);
+    await session.close();
+    const reopened = await open(vault);
+    const inside = reopened.getState().docs[id]!.content![0]!.content!;
+    const outside = reopened.getState().docs[index]!.content![0]!.content!;
+    const pdfPage = idOf(reopened, 'Page.pdf');
+    const page = idOf(reopened, 'Page');
+    await reopened.close();
+    expect(inside[0]).toMatchObject({
+      type: 'text',
+      text: 'paper',
+      marks: [{ attrs: { href: './My%20File.pdf' } }],
+    });
+    expect(outside[0]).toMatchObject({
+      type: 'text',
+      text: 'paper',
+      marks: [{ attrs: { href: './Cooking/My%20File.pdf' } }],
+    });
+    expect(outside[2]).toMatchObject({
+      type: 'pageLink',
+      attrs: { id: pdfPage, alias: 'note' },
+    });
+    expect(outside[4]).toMatchObject({
+      type: 'pageLink',
+      attrs: { id: page, anchor: 'section', alias: 'here' },
+    });
+  });
+
+  it('preserves a percent-encoded wiki target on edit and tracks it as a reference only', async () => {
+    const vault = new MemoryVault({
+      'Note.md': '[[files/My%20File.pdf|report]]\n',
+      'files/My File.pdf': 'file',
+    });
+    const session = await open(vault);
+    const id = idOf(session, 'Note');
+    await appendParagraph(session, id);
+    const state = session.getState();
+    await session.close();
+    expect(vault.text('Note.md')).toContain('[[files/My%20File.pdf|report]]');
+    expect(referencedFileIds(state)).toContain('files/My File.pdf');
+    expect(fileIdsInDoc(state.docs[id]!)).toEqual([]);
+  });
+
+  it('rejects encoded escapes and non-vault targets even when a matching filename exists', async () => {
+    const vault = new MemoryVault({
+      'Note.md':
+        '[[../own.pdf]] [[%2e%2e%2fown.pdf]] [[%2Fown.pdf]] [[%5cown.pdf]] [[C%3A/own.pdf]] [[%66ile%3Aown.pdf]] [[~/own.pdf]] [[own.pdf#section]]\n',
+      'own.pdf': 'file',
+    });
+    const session = await open(vault);
+    const links = session.getState().docs[idOf(session, 'Note')]!.content![0]!.content!;
+    await session.close();
+    expect(links.filter((node) => node.type === 'pageLink')).toHaveLength(8);
+    expect(links.flatMap((node) => node.marks ?? [])).toEqual([]);
+  });
 });
