@@ -1,6 +1,6 @@
 import type { en } from './locales/en';
 
-export type SupportedLocale = 'en' | 'es' | 'pt' | 'ru';
+export type SupportedLocale = 'en' | 'es' | 'pt' | 'ru' | 'ko';
 
 export interface LocaleInfo {
   id: SupportedLocale;
@@ -12,6 +12,7 @@ export const SUPPORTED_LOCALES: LocaleInfo[] = [
   { id: 'es', label: 'Español' },
   { id: 'pt', label: 'Português' },
   { id: 'ru', label: 'Русский' },
+  { id: 'ko', label: '한국어' },
 ];
 
 export type TranslationSchema = typeof en;
