@@ -355,7 +355,7 @@ export const ko: TranslationSchema = {
     sync: {
       ignore: '동기화 제외 항목',
       ignoreHelp:
-        '*.blend 또는 renders/처럼 보관함의 .morrowignore에 지정한 파일과 폴더는 각 기기에만 남습니다.',
+        '*.blend 또는 renders/처럼 볼트의 .morrowignore에 지정한 파일과 폴더는 각 기기에만 남습니다.',
       ignoreButton: '.morrowignore 편집',
       diagnostics: '진단 정보',
       diagnosticsHelp: '두 기기가 페어링이나 동기화가 안 될 때 양쪽에서 복사해 GitHub 이슈에 붙여넣으세요.',
