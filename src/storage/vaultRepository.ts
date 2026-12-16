@@ -105,7 +105,7 @@ export class VaultRepository implements WorkspaceRepository {
   // changes the watcher reports while a save is still writing files wait for it to finish. until then the
   // files written so far are not known as morrow's own, and would come back in as new pages
   private saving = 0;
-  private held: VaultChange[] = [];
+  private held = new Map<string, VaultChange>();
   private readonly historyCleared = new Set<PageId>();
   // saves per day, for the activity chart on the home page
   private readonly days = new Map<string, number>();
@@ -447,9 +447,9 @@ export class VaultRepository implements WorkspaceRepository {
       await this.runOps(ops, next);
     } finally {
       this.saving--;
-      if (this.saving === 0 && this.held.length > 0) {
-        const held = this.held;
-        this.held = [];
+      if (this.saving === 0 && this.held.size > 0) {
+        const held = [...this.held.values()];
+        this.held.clear();
         this.onChanges(held);
       }
     }
@@ -846,7 +846,7 @@ export class VaultRepository implements WorkspaceRepository {
 
   private onChanges(changes: VaultChange[]): void {
     if (this.saving > 0) {
-      this.held.push(...changes);
+      for (const change of changes) this.held.set(change.path, change);
       return;
     }
     // files that are not pages, which Files lists, are read again there

@@ -4,11 +4,11 @@ use rayon::prelude::*;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const MAX_FILES: usize = 200_000;
 const MAX_DEPTH: usize = 64;
@@ -1185,18 +1185,46 @@ pub fn file_path(relative: &str) -> Option<PathBuf> {
     resolve(relative).ok()
 }
 
+// windows reports a folder modification alongside the actual file change.
+// a move, creation or lone folder notification still needs a full walk.
+fn changed_paths(events: impl IntoIterator<Item = notify::Event>) -> Vec<PathBuf> {
+    use notify::{event::ModifyKind, EventKind};
+    let mut paths = BTreeMap::new();
+    for event in events {
+        let walk = !matches!(
+            event.kind,
+            EventKind::Modify(ModifyKind::Any | ModifyKind::Metadata(_))
+        );
+        for path in event.paths {
+            let flag = paths.entry(path).or_insert(false);
+            *flag |= walk;
+        }
+    }
+    let mut paths = paths.into_iter().peekable();
+    let mut result = Vec::new();
+    while let Some((path, walk)) = paths.next() {
+        if !walk
+            && paths
+                .peek()
+                .is_some_and(|(next, _)| next.starts_with(&path))
+        {
+            continue;
+        }
+        result.push(path);
+    }
+    result
+}
+
 // changes are gathered for a moment, then each path is looked at once
 fn start_watching(
     root: &Path,
     on_changes: impl Fn(Vec<Value>) + Send + 'static,
 ) -> Option<notify::RecommendedWatcher> {
     use notify::{RecursiveMode, Watcher};
-    let (send, receive) = mpsc::channel::<PathBuf>();
+    let (send, receive) = mpsc::channel::<notify::Event>();
     let mut watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
         if let Ok(event) = event {
-            for path in event.paths {
-                let _ = send.send(path);
-            }
+            let _ = send.send(event);
         }
     })
     .ok()?;
@@ -1205,12 +1233,15 @@ fn start_watching(
     std::thread::spawn(move || loop {
         // the channel closes when the watcher is dropped, which ends this thread
         let Ok(first) = receive.recv() else { return };
-        let mut pending: HashSet<PathBuf> = HashSet::from([first]);
-        while let Ok(more) = receive.recv_timeout(Duration::from_millis(150)) {
-            pending.insert(more);
-        }
+        let deadline = Instant::now() + Duration::from_millis(750);
+        let pending = std::iter::once(first).chain(std::iter::from_fn(|| {
+            let left = deadline.checked_duration_since(Instant::now())?;
+            receive
+                .recv_timeout(left.min(Duration::from_millis(150)))
+                .ok()
+        }));
         let mut changes = Vec::new();
-        for absolute in pending {
+        for absolute in changed_paths(pending) {
             let relative = to_relative(&root, &absolute);
             if relative.is_empty() || relative.contains(TEMP_MARK) || is_hidden(&relative) {
                 continue;
@@ -1278,6 +1309,28 @@ fn describe(root: &Path, absolute: &Path, relative: &str, changes: &mut Vec<Valu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn coalesces_folder_noise_but_keeps_moves_and_folder_only_events() {
+        use notify::{event::ModifyKind, Event, EventKind};
+        let folder = PathBuf::from("notes");
+        let file = folder.join("a.md");
+        let modified =
+            |p: &PathBuf| Event::new(EventKind::Modify(ModifyKind::Any)).add_path(p.clone());
+        assert_eq!(changed_paths([modified(&folder)]), [folder.clone()]);
+        assert_eq!(
+            changed_paths([modified(&file), modified(&folder), modified(&file)]),
+            [file.clone()]
+        );
+        let moved = Event::new(EventKind::Modify(ModifyKind::Name(
+            notify::event::RenameMode::To,
+        )))
+        .add_path(folder.clone());
+        assert_eq!(
+            changed_paths([moved, modified(&folder), modified(&file)]),
+            [folder, file]
+        );
+    }
 
     #[test]
     fn paths_stay_inside_the_vault() {
