@@ -8,13 +8,14 @@ import { displayTitle } from '../core/model';
 import type { PageId, PageMeta, WorkspaceState } from '../core/model';
 import type { Result } from '../core/result';
 import type { SaveStatus } from '../storage/saveQueue';
-import type { WorkspaceSession } from '../storage/session';
+import type { SessionLike } from '../storage/sessionProtocol';
+import { isSecondaryWindow } from './platform/desktop';
 import { toast } from './ui';
 import { t } from './i18n';
 
-let session: WorkspaceSession | null = null;
+let session: SessionLike | null = null;
 
-export function setSession(next: WorkspaceSession): void {
+export function setSession(next: SessionLike): void {
   session = next;
   // a formula's rollup() finds a relation's rows in the workspace open now
   setRelatedLookup((titles, databaseId) => {
@@ -33,7 +34,7 @@ export function setSession(next: WorkspaceSession): void {
   });
 }
 
-export function getSession(): WorkspaceSession {
+export function getSession(): SessionLike {
   if (!session) throw new Error('Workspace is not open yet.');
   return session;
 }
@@ -55,11 +56,22 @@ export function runAll(commands: Command[]): Result<WorkspaceState> {
   if (!result.ok) toast(result.error, { tone: 'error' });
   else {
     if (before) recordProperties(before);
-    runAutomations(prior, result.value, commands);
-    syncBackRelations(prior, commands);
-    checkNames(commands);
+    // secondary windows let the primary host run automations and two-way relations once
+    if (!isSecondaryWindow()) {
+      runHostPostEffects(prior, result.value, commands);
+      checkNames(commands);
+    }
   }
   return result;
+}
+
+export function runHostPostEffects(
+  prior: WorkspaceState,
+  next: WorkspaceState,
+  commands: Command[],
+): void {
+  runAutomations(prior, next, commands);
+  syncBackRelations(prior, commands);
 }
 
 // a database that wants each name once warns when a row is given one another row has. a title is renamed on

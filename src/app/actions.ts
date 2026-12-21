@@ -15,6 +15,7 @@ import {
   CheckSquare,
   Copy,
   Download,
+  ExternalLink,
   FileDown,
   FileText,
   FileUp,
@@ -79,7 +80,7 @@ import {
 } from './tabs';
 import { chooseVaultFolder } from './vaults';
 import { getPreferences, resolvedTheme, setPreferences } from './platform/preferences';
-import { activeRoute, navigate } from './router';
+import { activeRoute, navigate, routeHash } from './router';
 import { pluginActions } from './plugins/registry';
 import { getUi, openDialog, setUi, toast } from './ui';
 import { t } from './i18n';
@@ -146,6 +147,25 @@ export const ACTIONS: Action[] = [
     icon: Plus,
     keywords: 'tabs split',
     run: () => openTab(activeHash()),
+  },
+  {
+    id: 'window.new',
+    label: 'New window',
+    group: 'View',
+    icon: ExternalLink,
+    keywords: 'window popout detach separate monitor',
+    enabled: () => desktop?.windows !== undefined,
+    run: () => void desktop?.windows?.open('#/'),
+  },
+  {
+    id: 'window.openPage',
+    label: 'Open this page in a new window',
+    group: 'Page',
+    icon: ExternalLink,
+    keywords: 'window popout detach separate monitor',
+    enabled: ({ pageId }) => pageId !== null && desktop?.windows !== undefined,
+    run: ({ pageId }) =>
+      pageId && void desktop?.windows?.open(routeHash({ name: 'page', id: pageId, find: null })),
   },
   {
     id: 'tab.reopen',

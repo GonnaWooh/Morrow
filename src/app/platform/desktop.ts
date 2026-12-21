@@ -347,7 +347,25 @@ export interface DesktopAcpApi {
   onEvent(listener: (event: AcpEvent) => void): () => void;
 }
 
+export interface DesktopWindowsApi {
+  role: 'primary' | 'secondary';
+  label: string;
+  initialHash: string | null;
+  open(hash?: string): Promise<string>;
+  detachTab(hash?: string): Promise<string | null>;
+  closeSelf(): Promise<void>;
+  list(): Promise<string[]>;
+  emit(target: string, event: string, payload: unknown): Promise<void>;
+  on(event: string, listener: (payload: unknown) => void): () => void;
+  requestSnapshot(): Promise<ArrayBuffer>;
+  provideSnapshot(requestId: string, bytes: Uint8Array): Promise<void>;
+  stashBlob(data: ArrayBuffer): Promise<string>;
+  takeBlob(id: string): Promise<ArrayBuffer>;
+  resetSecondary(): Promise<void>;
+}
+
 export interface DesktopBridge {
+  windows?: DesktopWindowsApi;
   assistant?: DesktopAssistantApi;
   acp?: DesktopAcpApi;
   updates?: DesktopUpdatesApi;
@@ -424,6 +442,10 @@ declare global {
 export const desktop: DesktopBridge | null =
   typeof window !== 'undefined' ? (window.morrow ?? tauriBridge()) : null;
 if (desktop && typeof window !== 'undefined') window.morrow = desktop;
+
+export function isSecondaryWindow(): boolean {
+  return desktop?.windows?.role === 'secondary';
+}
 
 // a file in the open vault, or a picture or video elsewhere on the computer, as an address the page can load.
 // the webviews of windows and android have no addresses of their own kind, there they look like a website on

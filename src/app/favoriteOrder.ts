@@ -2,7 +2,7 @@
 // added to favourites goes to the top, and favourites can be dragged into an order of their own
 import { useSyncExternalStore } from 'react';
 import type { PageId } from '../core/model';
-import { desktop } from './platform/desktop';
+import { desktop, isSecondaryWindow } from './platform/desktop';
 
 const FILE = '.morrow/favorites.json';
 let order: PageId[] = [];
@@ -37,6 +37,11 @@ export function useFavoriteOrder(): PageId[] {
   );
 }
 
+export function reloadFavoriteOrder(): Promise<void> {
+  loaded = null;
+  return loadFavoriteOrder();
+}
+
 async function save(next: PageId[]): Promise<void> {
   await loadFavoriteOrder();
   order = next;
@@ -44,6 +49,9 @@ async function save(next: PageId[]): Promise<void> {
   await desktop?.vault?.apply([
     { op: 'write', path: FILE, text: `${JSON.stringify({ order: next }, null, 2)}\n` },
   ]);
+  void desktop?.windows?.emit(isSecondaryWindow() ? 'main' : 'all-secondary', 'window:meta-changed', {
+    kind: 'favoriteOrder',
+  });
 }
 
 // a page made a favourite goes to the top, one taken out leaves the order

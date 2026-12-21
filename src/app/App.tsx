@@ -21,7 +21,7 @@ import { captureFilesToToday, captureToToday, ensureToday, writeAutoBackup } fro
 import { dateKey, findDailyNote } from '../core/daily';
 import { startAutoSync, syncWith } from './sync';
 import { startUpdateChecks } from './updates';
-import { desktop, isMac, watchTitleBar } from './platform/desktop';
+import { desktop, isMac, isSecondaryWindow, watchTitleBar } from './platform/desktop';
 import {
   applySpellcheck,
   getPreferences,
@@ -34,7 +34,10 @@ import { navigate, openPage, parseRoute, routeHash, useRoute } from './router';
 import type { Route } from './router';
 import { getUi, openDialog, setUi, toast, useUi } from './ui';
 import { loadCustomCss } from './customCss';
-import { loadTagColors } from './tagColors';
+import { loadTagColors, reloadTagColors } from './tagColors';
+import { reloadSidebarSections } from './sidebarSections';
+import { reloadFavoriteOrder } from './favoriteOrder';
+import { displayTitle } from '../core/model';
 import {
   activateTabAt,
   claimNavigation,
@@ -180,15 +183,15 @@ function useHidePointerWhileTyping() {
 // links and words shared from another app on a phone go into today's note, when morrow opens from the share
 // sheet or comes back to the front. on a computer the quick capture box sends its notes here the same way
 function useSharedText() {
-  useEffect(
-    () =>
-      desktop?.onCaptureText?.((text) => {
-        if (captureToToday(text)) toast(t('toasts.addedToToday'), { durationMs: 3000 });
-      }),
-    [],
-  );
+  const secondary = isSecondaryWindow();
   useEffect(() => {
-    if (!desktop?.takeShared) return;
+    if (secondary) return;
+    return desktop?.onCaptureText?.((text) => {
+      if (captureToToday(text)) toast(t('toasts.addedToToday'), { durationMs: 3000 });
+    });
+  }, [secondary]);
+  useEffect(() => {
+    if (secondary || !desktop?.takeShared) return;
     const take = () => {
       if (document.visibilityState !== 'visible') return;
       void desktop?.takeShared?.().then(async ({ text, files }) => {
@@ -204,7 +207,7 @@ function useSharedText() {
       document.removeEventListener('visibilitychange', take);
       window.removeEventListener('focus', take);
     };
-  }, []);
+  }, [secondary]);
 }
 
 // copying text says so at the bottom of the window, the way copying a picture does. a copy that put
@@ -234,6 +237,7 @@ function useCopyToast() {
 function useLifecycle() {
   useEffect(() => {
     const session = getSession();
+    const secondary = isSecondaryWindow();
     const flush = () => {
       commitEditors();
       void session.flush();
@@ -253,7 +257,7 @@ function useLifecycle() {
         commitEditors();
         flushPlaces();
         await session.flush();
-        await writeAutoBackup();
+        if (!secondary) await writeAutoBackup();
         return;
       }
       if (id.startsWith('page:')) {
@@ -268,11 +272,21 @@ function useLifecycle() {
       runAction(id);
     });
 
+    const stopMeta = secondary
+      ? desktop?.windows?.on('window:meta-changed', (raw) => {
+          const kind = (raw as { kind?: unknown } | null)?.kind;
+          if (kind === 'customCss') void loadCustomCss();
+          else if (kind === 'tagColors') void reloadTagColors();
+          else if (kind === 'sidebarSections') void reloadSidebarSections();
+          else if (kind === 'favoriteOrder') void reloadFavoriteOrder();
+        })
+      : undefined;
+
     void loadCustomCss();
-    const stopSync = startAutoSync();
-    const stopUpdates = startUpdateChecks();
+    const stopSync = secondary ? () => {} : startAutoSync();
+    const stopUpdates = secondary ? () => {} : startUpdateChecks();
     // a vault just copied from another computer fills up straight away
-    const copyFrom = sessionStorage.getItem('morrow.syncAfterOpen');
+    const copyFrom = secondary ? null : sessionStorage.getItem('morrow.syncAfterOpen');
     if (copyFrom) {
       sessionStorage.removeItem('morrow.syncAfterOpen');
       void syncWith(copyFrom).then((result) =>
@@ -289,11 +303,12 @@ function useLifecycle() {
         ),
       );
     }
-    const stopBackups = desktop ? scheduleBackups(document, () => void writeAutoBackup()) : null;
+    const stopBackups = !secondary && desktop ? scheduleBackups(document, () => void writeAutoBackup()) : null;
     return () => {
       window.removeEventListener('beforeunload', onBeforeUnload);
       document.removeEventListener('visibilitychange', onVisibility);
       unsubscribe?.();
+      stopMeta?.();
       stopSync();
       stopUpdates();
       stopBackups?.();
@@ -506,8 +521,9 @@ function useStartPage() {
   useEffect(() => {
     if (started) return;
     started = true;
-    // a window opened at a particular place, or a brand new vault showing its guide, stays as it is
-    if ((window.location.hash && window.location.hash !== '#/') || getSession().firstRun) return;
+    // a secondary window or a window opened at a particular place stays as it is
+    if (isSecondaryWindow() || (window.location.hash && window.location.hash !== '#/') || getSession().firstRun)
+      return;
     const { startPage: start, hiddenModules, autoDaily } = getPreferences();
     if (start === 'last') goBack('main');
     else if (start === 'today' && !hiddenModules.includes('daily')) {
@@ -516,6 +532,21 @@ function useStartPage() {
       if (id) navigate({ name: 'page', id, find: null }, { replace: true, pane: 'main' });
     }
   }, []);
+}
+
+function useDocumentTitle(route: Route) {
+  useEffect(() => {
+    const update = () => {
+      if (route.name === 'page') {
+        const page = getState().pages[route.id];
+        document.title = page ? `${displayTitle(page)} — Morrow` : 'Morrow';
+      } else {
+        document.title = 'Morrow';
+      }
+    };
+    update();
+    return getSession().subscribe(update);
+  }, [route]);
 }
 
 export function App() {
@@ -541,9 +572,10 @@ export function App() {
   useLifecycle();
   useHidePointerWhileTyping();
   useSharedText();
+  useDocumentTitle(route);
   // the first time morrow opens on this computer it says hello and asks how it should look
   useEffect(() => {
-    if (!getPreferences().onboarded) openDialog({ kind: 'welcome' });
+    if (!isSecondaryWindow() && !getPreferences().onboarded) openDialog({ kind: 'welcome' });
   }, []);
   // tags keep the colours picked for them from the first page drawn
   useEffect(() => void loadTagColors(), []);

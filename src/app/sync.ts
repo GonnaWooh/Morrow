@@ -206,6 +206,7 @@ export async function copyVaultFrom(peerId: string, dir: string): Promise<{ ok: 
   sessionStorage.setItem('morrow.syncAfterOpen', peerId);
   const selected = await vault.select(dir);
   if (!selected.ok) return { ok: false, error: selected.error ?? t('toasts.folderNotOpened') };
+  await desktop?.windows?.resetSecondary();
   window.location.reload();
   return { ok: true };
 }

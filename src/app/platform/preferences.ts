@@ -352,7 +352,14 @@ export function tidySidebarOrder(order: SidebarItem[]): SidebarItem[] {
 
 function read(): Preferences {
   try {
-    const raw = localStorage.getItem(KEY);
+    return parsePreferences(localStorage.getItem(KEY));
+  } catch {
+    return defaults;
+  }
+}
+
+function parsePreferences(raw: string | null): Preferences {
+  try {
     if (!raw) return defaults;
     const parsed = JSON.parse(raw) as Partial<Preferences>;
     return {
@@ -557,6 +564,31 @@ export function setPreferences(patch: Partial<Preferences>): void {
     // storage can be unavailable, the preference still applies for this session
   }
   for (const listener of listeners) listener();
+}
+
+// keep shared appearance/language settings in sync across windows while leaving per-window layout local
+export function applyStoragePreferences(raw: string | null): void {
+  if (!raw) return;
+  const local = current;
+  const incoming = loadFrom(raw);
+  current = {
+    ...incoming,
+    sidebarOpen: local.sidebarOpen,
+    assistantOpen: local.assistantOpen,
+    splitShare: local.splitShare,
+  };
+  if (current.spellcheck !== local.spellcheck) applySpellcheck(current.spellcheck);
+  for (const listener of listeners) listener();
+}
+
+function loadFrom(raw: string): Preferences {
+  return parsePreferences(raw);
+}
+
+if (typeof window !== 'undefined') {
+  window.addEventListener('storage', (event) => {
+    if (event.key === KEY && event.newValue) applyStoragePreferences(event.newValue);
+  });
 }
 
 // called whenever a preference changes, outside react

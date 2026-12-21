@@ -1,6 +1,6 @@
 import { commitEditors } from './editor/commits';
 import { COPY_LEGACY_KEY } from './legacy';
-import { desktop } from './platform/desktop';
+import { desktop, isSecondaryWindow } from './platform/desktop';
 import { t } from './i18n';
 import { toast } from './ui';
 import { getSession } from './workspace';
@@ -9,6 +9,12 @@ import { getSession } from './workspace';
 export async function switchVault(dir: string, options: { copyLegacy?: boolean } = {}): Promise<boolean> {
   const vault = desktop?.vault;
   if (!vault) return false;
+  if (isSecondaryWindow() && desktop?.windows) {
+    commitEditors();
+    await getSession().flush();
+    await desktop.windows.emit('main', 'window:switch-vault', { dir, options });
+    return true;
+  }
   try {
     commitEditors();
     await getSession().flush();
@@ -21,6 +27,7 @@ export async function switchVault(dir: string, options: { copyLegacy?: boolean }
     return false;
   }
   if (options.copyLegacy) sessionStorage.setItem(COPY_LEGACY_KEY, '1');
+  await desktop?.windows?.resetSecondary();
   window.location.reload();
   return true;
 }

@@ -2,7 +2,7 @@
 // vault in .morrow/sidebar-sections.json, pages are put in one from their menu
 import { useSyncExternalStore } from 'react';
 import type { PageId } from '../core/model';
-import { desktop } from './platform/desktop';
+import { desktop, isSecondaryWindow } from './platform/desktop';
 import { newId } from './platform/files';
 
 export interface SidebarSection {
@@ -65,6 +65,11 @@ export function getSidebarSections(): SidebarSection[] {
   return sections;
 }
 
+export function reloadSidebarSections(): Promise<void> {
+  loaded = null;
+  return loadSidebarSections();
+}
+
 async function save(next: SidebarSection[]): Promise<void> {
   await loadSidebarSections();
   sections = next;
@@ -72,6 +77,9 @@ async function save(next: SidebarSection[]): Promise<void> {
   await desktop?.vault?.apply([
     { op: 'write', path: FILE, text: `${JSON.stringify({ sections: next }, null, 2)}\n` },
   ]);
+  void desktop?.windows?.emit(isSecondaryWindow() ? 'main' : 'all-secondary', 'window:meta-changed', {
+    kind: 'sidebarSections',
+  });
 }
 
 export function addSection(name: string, pageId?: PageId): Promise<void> {

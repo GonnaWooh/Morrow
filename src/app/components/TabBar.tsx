@@ -4,6 +4,7 @@ import {
   CalendarCheck,
   Columns2,
   Copy,
+  ExternalLink,
   GraduationCap,
   Hash,
   Home,
@@ -26,11 +27,13 @@ import type { WorkspaceState } from '../../core/model';
 import { formatShortcut } from '../actions';
 import { t } from '../i18n';
 import { parseRoute } from '../router';
+import { desktop } from '../platform/desktop';
 import {
   activateTab,
   closeOtherTabs,
   closeTab,
   closeTabsToRight,
+  getTabs,
   moveTab,
   openSide,
   openTab,
@@ -111,12 +114,22 @@ export function TabBar() {
   const state = useDeferredValue(useWorkspace());
   const [menu, setMenu] = useState<{ tab: Tab; at: DOMRect } | null>(null);
   const strip = useRef<HTMLDivElement>(null);
+  const draggingTab = useRef<Tab | null>(null);
+  const droppedInside = useRef(false);
+  const dragCanceled = useRef(false);
   // the tab being shown stays in view when there are more tabs than room
   useEffect(() => {
     strip.current
       ?.querySelector<HTMLElement>('.tab.is-active')
       ?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
   }, [active, tabs.length]);
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if (draggingTab.current && event.key === 'Escape') dragCanceled.current = true;
+    };
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
+  }, []);
 
   const entries = (tab: Tab): MenuEntry[] => {
     const index = tabs.findIndex((item) => item.id === tab.id);
@@ -134,6 +147,26 @@ export function TabBar() {
           openSide(tab.hash);
         },
       },
+      ...(desktop?.windows
+        ? [
+            {
+              label: t('tabs.openInNewWindow'),
+              icon: ExternalLink,
+              onSelect: () => void desktop?.windows?.open(tab.hash),
+            },
+            {
+              label: t('tabs.moveToNewWindow'),
+              icon: ExternalLink,
+              disabled: tabs.length < 2 || tab.pinned,
+              onSelect: () =>
+                void desktop?.windows?.open(tab.hash).then(() => {
+                  const latest = getTabs();
+                  const current = latest.tabs.find((item) => item.id === tab.id);
+                  if (current && !current.pinned && latest.tabs.length > 1) closeTab(tab.id);
+                }),
+            },
+          ]
+        : []),
       { separator: true },
       {
         label: t('tabs.closeTab'),
@@ -161,7 +194,21 @@ export function TabBar() {
   return (
     // the bar keeps clear of the window's own buttons, the strip inside it scrolls when tabs run out of room
     <div className={`tab-bar${tabs.length < 2 ? ' is-single' : ''}`}>
-      <div ref={strip} className="tab-strip" role="tablist" aria-label={t('tabs.openTabsAria')}>
+      <div
+        ref={strip}
+        className="tab-strip"
+        role="tablist"
+        aria-label={t('tabs.openTabsAria')}
+        onDragOver={(event) =>
+          event.dataTransfer.types.includes('text/x-morrow-tab') && event.preventDefault()
+        }
+        onDrop={(event) => {
+          const id = event.dataTransfer.getData('text/x-morrow-tab');
+          if (!id) return;
+          droppedInside.current = true;
+          moveTab(id, tabs.length - 1);
+        }}
+      >
         {tabs.map((tab, index) => {
           const main = describe(tab.hash, state);
           const side = tab.side ? describe(tab.side.hash, state) : null;
@@ -175,13 +222,38 @@ export function TabBar() {
               className={`tab${tab.id === active ? ' is-active' : ''}${tab.pinned ? ' is-pinned' : ''}`}
               title={title}
               draggable
-              onDragStart={(event) => event.dataTransfer.setData('text/x-morrow-tab', tab.id)}
+              onDragStart={(event) => {
+                draggingTab.current = tab;
+                droppedInside.current = false;
+                dragCanceled.current = false;
+                event.dataTransfer.setData('text/x-morrow-tab', tab.id);
+                event.dataTransfer.effectAllowed = 'move';
+              }}
               onDragOver={(event) =>
                 event.dataTransfer.types.includes('text/x-morrow-tab') && event.preventDefault()
               }
               onDrop={(event) => {
+                event.stopPropagation();
                 const id = event.dataTransfer.getData('text/x-morrow-tab');
-                if (id) moveTab(id, index);
+                if (id) {
+                  droppedInside.current = true;
+                  moveTab(id, index);
+                }
+              }}
+              onDragEnd={() => {
+                const dragged = draggingTab.current;
+                const stayed = droppedInside.current;
+                const canceled = dragCanceled.current;
+                draggingTab.current = null;
+                droppedInside.current = false;
+                dragCanceled.current = false;
+                if (!dragged || stayed || canceled || !desktop?.windows) return;
+                void desktop.windows.detachTab(dragged.hash).then((created) => {
+                  if (!created) return;
+                  const latest = getTabs();
+                  const current = latest.tabs.find((item) => item.id === dragged.id);
+                  if (current && !current.pinned && latest.tabs.length > 1) closeTab(dragged.id);
+                });
               }}
               onClick={() => activateTab(tab.id)}
               onAuxClick={(event) => event.button === 1 && !tab.pinned && closeTab(tab.id)}

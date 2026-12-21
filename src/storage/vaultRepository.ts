@@ -827,6 +827,10 @@ export class VaultRepository implements WorkspaceRepository {
     return movedPath(this.fileMoves, id);
   }
 
+  fileMovesSnapshot(): readonly (readonly [string, string])[] {
+    return [...this.fileMoves];
+  }
+
   async getFile(id: FileId): Promise<StoredFile | null> {
     const path = this.currentFileId(id);
     const data = await this.bridge.readBytes(path);

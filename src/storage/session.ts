@@ -161,6 +161,10 @@ export class WorkspaceSession {
     return this.repository.currentFileId?.(id) ?? id;
   }
 
+  fileMovesSnapshot(): readonly (readonly [string, string])[] {
+    return this.repository.fileMovesSnapshot?.() ?? [];
+  }
+
   onExternal(listener: (patch: ExternalPatch, accepted: PageId[]) => void): () => void {
     this.externalListeners.add(listener);
     return () => this.externalListeners.delete(listener);
