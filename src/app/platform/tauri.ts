@@ -30,13 +30,18 @@ declare global {
 
 type Listener = (id: string) => void | Promise<void>;
 
-// a listener that can be removed straight away, though tauri hands back its remover a moment later
+// a listener scoped to this window only, so emit_to(otherLabel) never leaks across windows
 function subscribe<T>(event: string, handler: (payload: T) => void): () => void {
   let stopped = false;
   let remove: (() => void) | null = null;
-  void listen<T>(event, (message) => {
-    if (!stopped) handler(message.payload);
-  }).then((unlisten) => {
+  const label = getCurrentWindow().label;
+  void listen<T>(
+    event,
+    (message) => {
+      if (!stopped) handler(message.payload);
+    },
+    { target: { kind: 'WebviewWindow', label } },
+  ).then((unlisten) => {
     if (stopped) unlisten();
     else remove = unlisten;
   });
