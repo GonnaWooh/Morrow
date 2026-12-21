@@ -14,9 +14,16 @@ interface NativeInfo {
   capturesWindow: boolean;
 }
 
+interface NativeWindowInfo {
+  label: string;
+  role: 'primary' | 'secondary';
+  initialHash: string | null;
+}
+
 declare global {
   interface Window {
     __MORROW_INFO__?: NativeInfo;
+    __MORROW_WINDOW__?: NativeWindowInfo;
     __TAURI_INTERNALS__?: unknown;
   }
 }
@@ -102,6 +109,13 @@ export function tauriBridge(): DesktopBridge | null {
     if (payload && (payload.key === 'Home' || payload.key === 'End')) pressLineKey(payload);
   });
 
+  const windowInfo: NativeWindowInfo = window.__MORROW_WINDOW__ ?? {
+    label: 'main',
+    role: 'primary',
+    initialHash: null,
+  };
+  const isSecondary = windowInfo.role === 'secondary';
+
   // the quick capture box is a window of its own without the main window's buttons
   if (!(window as { __MORROW_CAPTURE__?: boolean }).__MORROW_CAPTURE__) setupWindow(info.platform, run);
 
@@ -115,10 +129,12 @@ export function tauriBridge(): DesktopBridge | null {
   const setZoom = (level: number) => {
     zoom = Math.round(Math.max(-3, Math.min(5, level)) * 2) / 2;
     void invoke('set_zoom', { factor: zoomFactor(zoom) });
-    try {
-      localStorage.setItem(ZOOM_KEY, String(zoom));
-    } catch {
-      // only lasts until morrow closes
+    if (!isSecondary) {
+      try {
+        localStorage.setItem(ZOOM_KEY, String(zoom));
+      } catch {
+        // only lasts until morrow closes
+      }
     }
     const percent = Math.round(zoomFactor(zoom) * 100);
     for (const listener of zoomListeners) listener(percent);
@@ -207,6 +223,26 @@ export function tauriBridge(): DesktopBridge | null {
     frameAllowed: (url) => invoke<boolean>('frame_allowed', { url }),
     ...(['win32', 'darwin', 'linux'].includes(info.platform)
       ? {
+          windows: {
+            role: windowInfo.role,
+            label: windowInfo.label,
+            initialHash: windowInfo.initialHash,
+            open: (hash?: string) => invoke<string>('window_open', { hash: hash ?? null }),
+            detachTab: (hash?: string) => invoke<string | null>('window_detach_tab', { hash: hash ?? null }),
+            closeSelf: () => invoke<void>('window_close_self'),
+            list: () => invoke<string[]>('window_list'),
+            emit: (target: string, event: string, payload: unknown) =>
+              invoke<void>('window_emit', { target, event, payload }),
+            on: (event: string, listener: (payload: unknown) => void) => subscribe(event, listener),
+            requestSnapshot: () => invoke<ArrayBuffer>('window_request_snapshot'),
+            provideSnapshot: (requestId: string, bytes: Uint8Array) =>
+              invoke<void>('window_provide_snapshot', bytes, {
+                headers: { 'request-id': encodeURIComponent(requestId) },
+              }),
+            stashBlob: (data: ArrayBuffer) => invoke<string>('window_stash_blob', new Uint8Array(data)),
+            takeBlob: (id: string) => invoke<ArrayBuffer>('window_take_blob', { id }),
+            resetSecondary: () => invoke<void>('window_reset_secondary'),
+          },
           backgroundSettings: () => invoke<BackgroundSettings>('background_settings'),
           setBackgroundSettings: (settings: BackgroundSettings) =>
             invoke<void>('set_background_settings', { settings }),

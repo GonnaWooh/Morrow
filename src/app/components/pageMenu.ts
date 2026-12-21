@@ -4,6 +4,7 @@ import {
   ArrowRightLeft,
   Copy,
   Database,
+  ExternalLink,
   FolderOpen,
   Lock,
   LockOpen,
@@ -59,7 +60,7 @@ import {
   setPreferences,
   toggleOutline,
 } from '../platform/preferences';
-import { navigate, openPage } from '../router';
+import { navigate, openPage, routeHash } from '../router';
 import { getUi, openDialog, setUi } from '../ui';
 import { childrenOf } from '../../core/tree';
 import { requestCanvasImage } from '../canvasImage';
@@ -126,6 +127,16 @@ export function pageMenuEntries(pageId: PageId, rename: () => void): MenuEntry[]
       icon: Network,
       onSelect: () => navigate({ name: 'graph', focus: pageId }),
     },
+    ...(desktop?.windows
+      ? [
+          {
+            label: t('pageMenu.openInNewWindow'),
+            icon: ExternalLink,
+            onSelect: () =>
+              void desktop?.windows?.open(routeHash({ name: 'page', id: pageId, find: null })),
+          },
+        ]
+      : []),
     ...(page.kind === 'page'
       ? [
           {

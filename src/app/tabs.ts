@@ -1,6 +1,7 @@
 // tabs remember a place each, like a browser: the open tab follows wherever you go.
 // a tab can be split in two, each side with its own back and forward history
 import { createContext, useContext, useSyncExternalStore } from 'react';
+import { desktop, isSecondaryWindow } from './platform/desktop';
 
 export type PaneId = 'main' | 'side';
 
@@ -46,33 +47,35 @@ function readPane(raw: unknown): PaneHistory | null {
 
 function load(): TabState {
   const here = window.location.hash || '#/';
-  try {
-    const raw = JSON.parse(localStorage.getItem(KEY) ?? 'null') as Partial<TabState> | null;
-    const tabs = Array.isArray(raw?.tabs)
-      ? raw.tabs
-          .filter((tab): tab is Tab => typeof tab?.id === 'string' && typeof tab.hash === 'string')
-          .slice(0, MAX_TABS)
-          .map((tab) => ({
-            ...readPane(tab)!,
-            id: tab.id,
-            side: readPane(tab.side),
-            ...(tab.pinned === true ? { pinned: true } : {}),
-          }))
-      : [];
-    const active = tabs.find((tab) => tab.id === raw?.active) ?? tabs[0];
-    if (active) {
-      // the window opens where it was, so the open tab starts there too
-      if (active.hash !== here) active.back = [...active.back, active.hash].slice(-MAX_HISTORY);
-      active.hash = here;
-      return {
-        tabs,
-        active: active.id,
-        pane: raw?.pane === 'side' && active.side ? 'side' : 'main',
-        closed: strings(raw?.closed, MAX_CLOSED),
-      };
+  if (!isSecondaryWindow()) {
+    try {
+      const raw = JSON.parse(localStorage.getItem(KEY) ?? 'null') as Partial<TabState> | null;
+      const tabs = Array.isArray(raw?.tabs)
+        ? raw.tabs
+            .filter((tab): tab is Tab => typeof tab?.id === 'string' && typeof tab.hash === 'string')
+            .slice(0, MAX_TABS)
+            .map((tab) => ({
+              ...readPane(tab)!,
+              id: tab.id,
+              side: readPane(tab.side),
+              ...(tab.pinned === true ? { pinned: true } : {}),
+            }))
+        : [];
+      const active = tabs.find((tab) => tab.id === raw?.active) ?? tabs[0];
+      if (active) {
+        // the window opens where it was, so the open tab starts there too
+        if (active.hash !== here) active.back = [...active.back, active.hash].slice(-MAX_HISTORY);
+        active.hash = here;
+        return {
+          tabs,
+          active: active.id,
+          pane: raw?.pane === 'side' && active.side ? 'side' : 'main',
+          closed: strings(raw?.closed, MAX_CLOSED),
+        };
+      }
+    } catch {
+      // tabs are a convenience, a fresh start is fine
     }
-  } catch {
-    // tabs are a convenience, a fresh start is fine
   }
   const id = newTabId();
   return {
@@ -86,12 +89,19 @@ function load(): TabState {
 let state: TabState | null = null;
 const current = (): TabState => (state ??= load());
 
+// exposed for tests that switch between primary and secondary window modes
+export function resetTabsForTest(): void {
+  state = null;
+}
+
 function set(next: TabState): void {
   state = next;
-  try {
-    localStorage.setItem(KEY, JSON.stringify(next));
-  } catch {
-    // not remembering tabs is harmless
+  if (!isSecondaryWindow()) {
+    try {
+      localStorage.setItem(KEY, JSON.stringify(next));
+    } catch {
+      // not remembering tabs is harmless
+    }
   }
   for (const listener of listeners) listener();
 }
@@ -344,7 +354,10 @@ export function setTabPinned(id: string, pinned: boolean): void {
 
 export function closeTab(id = current().active): void {
   const now = current();
-  if (now.tabs.length <= 1) return;
+  if (now.tabs.length <= 1) {
+    if (isSecondaryWindow() && !now.tabs[0]?.pinned) void desktop?.windows?.closeSelf();
+    return;
+  }
   const index = now.tabs.findIndex((tab) => tab.id === id);
   if (index === -1 || now.tabs[index]!.pinned) return;
   const tabs = now.tabs.filter((tab) => tab.id !== id);

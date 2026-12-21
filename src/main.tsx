@@ -18,6 +18,8 @@ import { startRecurring } from './app/recurring';
 import { startReminders } from './app/reminders';
 import { startFormulaAlerts } from './app/formulaAlerts';
 import { WorkspaceSession } from './storage/session';
+import { RemoteWorkspaceSession } from './storage/remoteSession';
+import { startWindowHost } from './storage/windowHost';
 import { VaultRepository } from './storage/vaultRepository';
 import { App } from './app/App';
 import { Logo } from './app/components/primitives';
@@ -25,14 +27,19 @@ import { VaultChooser } from './app/components/VaultChooser';
 import { QuickCaptureWindow } from './app/components/QuickCaptureWindow';
 import { commitEditors } from './app/editor/commits';
 import { COPY_LEGACY_KEY, copyLegacyInto, legacyPageCount } from './app/legacy';
-import { desktop } from './app/platform/desktop';
+import { desktop, isSecondaryWindow } from './app/platform/desktop';
 import { newId } from './app/platform/files';
 import { desktopVaultBridge } from './app/platform/vault';
 import { resolvedTheme, getPreferences } from './app/platform/preferences';
 import { t } from './app/i18n';
 import { toast } from './app/ui';
-import { setSession } from './app/workspace';
+import { runHostPostEffects, setSession } from './app/workspace';
 import { startPlugins } from './app/plugins';
+import { loadCustomCss } from './app/customCss';
+import { reloadTagColors } from './app/tagColors';
+import { reloadSidebarSections } from './app/sidebarSections';
+import { reloadFavoriteOrder } from './app/favoriteOrder';
+import { switchVault } from './app/vaults';
 
 type BootState =
   | { kind: 'loading' }
@@ -56,6 +63,22 @@ window.addEventListener('scroll', () => {
 async function openWorkspace(): Promise<BootState> {
   // morrow is a desktop app, pages are files in a folder the person chooses
   if (!desktop?.vault) return { kind: 'desktopOnly' };
+  if (isSecondaryWindow() && desktop.windows) {
+    if (desktop.windows.initialHash && (!window.location.hash || window.location.hash === '#/')) {
+      history.replaceState(null, '', desktop.windows.initialHash);
+    }
+    const opened = await RemoteWorkspaceSession.open(desktop.windows);
+    if (!opened.ok) return { kind: 'error', message: opened.error };
+    const session = opened.value;
+    session.beforeExternal = commitEditors;
+    session.setErrorHandler((message) => toast(message, { tone: 'error' }));
+    session.onExternal(({ equivalentPath }) => {
+      if (equivalentPath)
+        toast(t('toasts.equivalentPaths', { path: equivalentPath }), { tone: 'error', durationMs: 12_000 });
+    });
+    setSession(session);
+    return { kind: 'ready' };
+  }
   const vault = await desktop.vault.open();
   if (!vault.ok || !vault.root) return { kind: 'choose', legacy: await legacyPageCount().catch(() => 0) };
   const repository = new VaultRepository(desktopVaultBridge(desktop.vault, vault.root), newId);
@@ -85,6 +108,19 @@ async function openWorkspace(): Promise<BootState> {
   }
   await session.markInitialized();
   setSession(session);
+  if (desktop.windows?.role === 'primary') {
+    startWindowHost(session, desktop.windows, {
+      commitEditors,
+      onCommandApplied: runHostPostEffects,
+      onMetaChanged: (kind) => {
+        if (kind === 'customCss') void loadCustomCss();
+        else if (kind === 'tagColors') void reloadTagColors();
+        else if (kind === 'sidebarSections') void reloadSidebarSections();
+        else if (kind === 'favoriteOrder') void reloadFavoriteOrder();
+      },
+      onSwitchVault: (dir, options) => void switchVault(dir, options),
+    });
+  }
   startRecurring();
   emptyOldTrash();
   startReminders();
