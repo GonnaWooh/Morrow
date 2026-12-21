@@ -1295,7 +1295,10 @@ async fn sync_enable<R: Runtime>(app: AppHandle<R>, enabled: bool) -> Res<()> {
 #[allow(unused_variables)]
 async fn allow_local_network<R: Runtime>(app: &AppHandle<R>) {
     #[cfg(target_os = "android")]
-    sync::LOCAL_NETWORK_ALLOWED.store(device::local_network(app, true).await, Ordering::Relaxed);
+    sync::LOCAL_NETWORK_ALLOWED.store(
+        device::local_network(app, true).await,
+        std::sync::atomic::Ordering::Relaxed,
+    );
 }
 
 #[tauri::command]
