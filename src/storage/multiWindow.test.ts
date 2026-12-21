@@ -256,4 +256,44 @@ describe('multi-window session host and mirror', () => {
     stopHost();
     await primary.close();
   });
+
+  it('skips delta broadcasts while zero secondary windows are open and omits unchanged activity', async () => {
+    const primary = await setupPrimary();
+    const bus = createBus();
+    const mainTransport = bus.makeTransport('main', 'primary');
+    const secondaryTransport = bus.makeTransport('window-1', 'secondary');
+    const stopHost = startWindowHost(primary, mainTransport, {
+      commitEditors: () => {},
+      idleWhenEmpty: true,
+    });
+
+    bus.emitted.length = 0;
+    primary.execute({ type: 'page.rename', id: 'p1', title: 'While Alone', now: 10 });
+    expect(bus.emitted).toHaveLength(0);
+
+    // opening a secondary window activates syncing and resets baseline to current state
+    const opened = await RemoteWorkspaceSession.open(secondaryTransport);
+    expect(opened.ok).toBe(true);
+    if (!opened.ok) return;
+    expect(opened.value.getState().pages.p1?.title).toBe('While Alone');
+
+    bus.emitted.length = 0;
+    primary.execute({ type: 'page.rename', id: 'p2', title: 'Synced Edit', now: 20 });
+    const delta = bus.emitted.find(
+      (item) =>
+        item.event === 'window:delta' && Object.keys((item.payload as SessionDeltaPayload).pages).length > 0,
+    )?.payload as SessionDeltaPayload | undefined;
+    expect(delta?.pages.p2?.title).toBe('Synced Edit');
+    expect(delta?.activity).toBeUndefined();
+
+    // closing the last secondary window returns host to idle
+    await mainTransport.emit('main', 'window:presence', { count: 0 });
+    bus.emitted.length = 0;
+    primary.execute({ type: 'page.rename', id: 'p2', title: 'Alone Again', now: 30 });
+    expect(bus.emitted.filter((item) => item.event === 'window:delta')).toHaveLength(0);
+
+    await opened.value.close();
+    stopHost();
+    await primary.close();
+  });
 });

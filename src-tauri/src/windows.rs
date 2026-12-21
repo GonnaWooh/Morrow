@@ -19,6 +19,7 @@ const ALLOWED_EVENTS: &[&str] = &[
     "window:rpc-reply",
     "window:meta-changed",
     "window:switch-vault",
+    "window:presence",
 ];
 
 static NEXT_WINDOW_ID: AtomicU64 = AtomicU64::new(1);
@@ -132,11 +133,12 @@ pub fn set_main_hidden(hidden: bool) {
     MAIN_HIDDEN.store(hidden, Ordering::SeqCst);
 }
 
-pub fn register_secondary(label: &str) {
+pub fn register_secondary(label: &str) -> usize {
     let mut guard = registry().lock().unwrap_or_else(|poison| poison.into_inner());
     guard.secondary.insert(label.to_string());
     guard.closing.remove(label);
     guard.ready_to_close.remove(label);
+    guard.secondary.len()
 }
 
 pub fn begin_close(label: &str) -> bool {
@@ -165,13 +167,18 @@ pub fn is_close_ready(label: &str) -> bool {
     guard.ready_to_close.contains(label)
 }
 
-// returns true if the hidden primary window should now close and shut down cleanly
-pub fn finish_destroyed(label: &str) -> bool {
+// returns (should_close_hidden_main, remaining_secondary_count)
+pub fn finish_destroyed(label: &str) -> (bool, usize) {
     let mut guard = registry().lock().unwrap_or_else(|poison| poison.into_inner());
     guard.secondary.remove(label);
     guard.closing.remove(label);
     guard.ready_to_close.remove(label);
-    is_main_hidden() && guard.secondary.is_empty()
+    let remaining = guard.secondary.len();
+    (is_main_hidden() && remaining == 0, remaining)
+}
+
+fn notify_presence<R: Runtime>(app: &AppHandle<R>, count: usize) {
+    let _ = app.emit_to("main", "window:presence", json!({ "count": count }));
 }
 
 pub fn is_outside_rect(
@@ -306,7 +313,8 @@ pub fn reset_secondary_windows<R: Runtime>(app: &AppHandle<R>) {
         if let Some(window) = app.get_webview_window(&label) {
             let _ = window.close();
         } else {
-            let _ = finish_destroyed(&label);
+            let (_, count) = finish_destroyed(&label);
+            notify_presence(app, count);
         }
     }
 }
@@ -417,7 +425,8 @@ pub fn create_secondary_window<R: Runtime>(
     let dark = matches!(window.theme(), Ok(tauri::Theme::Dark));
     let _ = window.set_background_color(Some(if dark { crate::DARK } else { crate::LIGHT }));
     crate::native::setup_webview(&window);
-    register_secondary(&label);
+    let count = register_secondary(&label);
+    notify_presence(app, count);
     let _ = window.show();
     let _ = window.set_focus();
 
@@ -446,7 +455,9 @@ pub fn create_secondary_window<R: Runtime>(
             });
         }
         tauri::WindowEvent::Destroyed => {
-            if finish_destroyed(&event_label) {
+            let (close_main, count) = finish_destroyed(&event_label);
+            notify_presence(&app_for_event, count);
+            if close_main {
                 if let Some(main) = app_for_event.get_webview_window("main") {
                     set_main_hidden(false);
                     let _ = main.close();

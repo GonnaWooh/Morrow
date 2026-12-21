@@ -16,6 +16,8 @@ import type {
 
 export interface WindowHostOptions {
   commitEditors: () => void;
+  // when true, start idle until a secondary window opens or requests a snapshot
+  idleWhenEmpty?: boolean;
   onCommandApplied?: (prior: WorkspaceState, next: WorkspaceState, commands: Command[]) => void;
   onMetaChanged?: (kind: string) => void;
   onSwitchVault?: (dir: string, options?: { copyLegacy?: boolean }) => void;
@@ -66,14 +68,26 @@ export function startWindowHost(
   options: WindowHostOptions,
 ): () => void {
   let seq = 0;
+  let hasSecondary = !options.idleWhenEmpty;
   let lastState = session.getState();
   let lastUnreadable = new Set(session.unreadable);
-  let lastPaths = buildPaths(session, lastState);
-  let lastMoves = JSON.stringify(session.fileMovesSnapshot());
+  let lastPaths = hasSecondary ? buildPaths(session, lastState) : {};
+  let lastMoves = hasSecondary ? JSON.stringify(session.fileMovesSnapshot()) : '[]';
+  let lastActivity = hasSecondary ? JSON.stringify(session.activity()) : '{}';
   let lastSaveStatus = JSON.stringify(session.queue.status);
   let pendingOrigin: { origin: string; originSeq: number } | null = null;
   let pendingExternal: { patch: ExternalPatch; accepted: PageId[] } | null = null;
   const encoder = new TextEncoder();
+
+  const syncBaseline = (state: WorkspaceState) => {
+    lastState = state;
+    lastUnreadable = new Set(session.unreadable);
+    lastPaths = buildPaths(session, state);
+    lastMoves = JSON.stringify(session.fileMovesSnapshot());
+    lastActivity = JSON.stringify(session.activity());
+    lastSaveStatus = JSON.stringify(session.queue.status);
+    pendingExternal = null;
+  };
 
   const emitDelta = (delta: Omit<SessionDeltaPayload, 'seq'>) => {
     seq += 1;
@@ -81,6 +95,10 @@ export function startWindowHost(
   };
 
   const broadcastStateDelta = () => {
+    if (!hasSecondary) {
+      pendingExternal = null;
+      return;
+    }
     const next = session.getState();
     const pages: Record<PageId, PageMeta> = {};
     const docs: Record<PageId, DocNode> = {};
@@ -141,8 +159,14 @@ export function startWindowHost(
 
     lastState = next;
     lastUnreadable = new Set(session.unreadable);
-    lastPaths = buildPaths(session, next);
+    for (const [id, path] of Object.entries(paths)) lastPaths[id] = path;
+    for (const id of removedPaths) delete lastPaths[id];
     lastMoves = movesKey;
+
+    const activity = session.activity();
+    const activityKey = JSON.stringify(activity);
+    const hasActivity = activityKey !== lastActivity;
+    if (hasActivity) lastActivity = activityKey;
 
     emitDelta({
       origin,
@@ -156,13 +180,14 @@ export function startWindowHost(
       ...(Object.keys(paths).length ? { paths } : {}),
       ...(removedPaths.length ? { removedPaths } : {}),
       ...(hasMoves ? { fileMoves: moves.map(([from, to]) => [from, to]) } : {}),
-      activity: session.activity(),
+      ...(hasActivity ? { activity } : {}),
       ...(external ? { externalPatch: external.patch, externalAccepted: external.accepted } : {}),
     });
   };
 
   const stopSession = session.subscribe(broadcastStateDelta);
   const stopQueue = session.queue.subscribe(() => {
+    if (!hasSecondary) return;
     const status = session.queue.status;
     const serialized = JSON.stringify(status);
     if (serialized === lastSaveStatus) return;
@@ -177,6 +202,7 @@ export function startWindowHost(
     });
   });
   const stopExternal = session.onExternal((patch, accepted) => {
+    if (!hasSecondary) return;
     if (accepted.length > 0) {
       pendingExternal = { patch, accepted };
       broadcastStateDelta();
@@ -193,6 +219,7 @@ export function startWindowHost(
     }
   });
   const stopFiles = session.onFilesChange(() => {
+    if (!hasSecondary) return;
     emitDelta({
       origin: transport.label,
       originSeq: 0,
@@ -203,10 +230,20 @@ export function startWindowHost(
     });
   });
 
+  const stopPresence = transport.on('window:presence', (raw) => {
+    const count = (raw as { count?: unknown } | null)?.count;
+    if (typeof count !== 'number') return;
+    const nextActive = count > 0;
+    if (nextActive && !hasSecondary) syncBaseline(session.getState());
+    hasSecondary = nextActive;
+  });
+
   const stopSnapshot = transport.on('window:snapshot-requested', (payload) => {
     const requestId = (payload as { requestId?: unknown } | null)?.requestId;
     if (typeof requestId !== 'string') return;
     const state = session.getState();
+    hasSecondary = true;
+    syncBaseline(state);
     const snapshot: SessionSnapshotPayload = {
       seq,
       state,
@@ -217,7 +254,7 @@ export function startWindowHost(
       supportsEncryption: session.supportsEncryption,
       canReplaceFiles: session.canReplaceFiles,
       saveStatus: session.queue.status,
-      paths: buildPaths(session, state),
+      paths: { ...lastPaths },
       fileMoves: session.fileMovesSnapshot().map(([from, to]) => [from, to]),
       activity: session.activity(),
     };
@@ -360,6 +397,7 @@ export function startWindowHost(
     stopQueue();
     stopExternal();
     stopFiles();
+    stopPresence();
     stopSnapshot();
     stopCommand();
     stopRpc();

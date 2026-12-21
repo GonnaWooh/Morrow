@@ -111,6 +111,7 @@ async function openWorkspace(): Promise<BootState> {
   if (desktop.windows?.role === 'primary') {
     startWindowHost(session, desktop.windows, {
       commitEditors,
+      idleWhenEmpty: true,
       onCommandApplied: runHostPostEffects,
       onMetaChanged: (kind) => {
         if (kind === 'customCss') void loadCustomCss();
