@@ -108,6 +108,10 @@ pub fn is_secondary_label(label: &str) -> bool {
     label.starts_with("window-")
 }
 
+pub fn should_restore_main(main_hidden: bool, main_visible: bool, main_minimized: bool) -> bool {
+    main_hidden || !main_visible || main_minimized
+}
+
 pub fn secondary_labels() -> Vec<String> {
     let guard = registry().lock().unwrap_or_else(|poison| poison.into_inner());
     let mut labels: Vec<String> = guard.secondary.iter().cloned().collect();
@@ -529,5 +533,14 @@ mod tests {
         assert!(is_allowed_event("window:rpc"));
         assert!(!is_allowed_event("morrow:capture-text"));
         assert!(!is_allowed_event("vault:changes"));
+    }
+
+    #[test]
+    fn relaunch_restores_hidden_or_minimized_main_else_opens_secondary() {
+        assert!(should_restore_main(true, false, false));
+        assert!(should_restore_main(true, true, false));
+        assert!(should_restore_main(false, false, false));
+        assert!(should_restore_main(false, true, true));
+        assert!(!should_restore_main(false, true, false));
     }
 }

@@ -1844,7 +1844,20 @@ pub fn run() {
     {
         builder = builder
             .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-                bring_forward(app)
+                let app = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    let Some(main) = main_window(&app) else {
+                        return;
+                    };
+                    let visible = main.is_visible().unwrap_or(false);
+                    let minimized = main.is_minimized().unwrap_or(false);
+                    if windows::should_restore_main(windows::is_main_hidden(), visible, minimized) {
+                        bring_forward(&app);
+                    } else {
+                        let _ =
+                            windows::create_secondary_window(&app, &main, None, None, &info_script());
+                    }
+                });
             }))
             .plugin(
                 tauri_plugin_window_state::Builder::default()
