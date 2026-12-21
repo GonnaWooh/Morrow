@@ -36,7 +36,7 @@ android {
         applicationId = "app.morrow.custom"
         minSdk = 26
         targetSdk = 37
-        val customBuild = 2
+        val customBuild = 3
         versionCode = tauriProperties.getProperty("tauri.android.versionCode", "1").toInt() * 100 + customBuild
         versionName = tauriProperties.getProperty("tauri.android.versionName", "1.0") + "-$customBuild"
     }
