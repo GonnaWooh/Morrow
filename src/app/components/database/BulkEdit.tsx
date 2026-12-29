@@ -1,7 +1,14 @@
-import { Check, Pencil, Plus, X } from 'lucide-react';
+import { Check, Pencil, Plus, Trash2, X } from 'lucide-react';
+import { trashRows } from '../../operations';
 import { useState } from 'react';
 import type { DatabaseDef, PageId, PageMeta, PropDef, PropValue } from '../../../core/model';
-import { displayTitle } from '../../../core/model';
+import { validContact } from '../../../core/contact';
+import { isDateValue } from '../../../core/dates';
+import { placeValue } from '../../../core/place';
+import { displayTitle, isAutomatic } from '../../../core/model';
+import { limitRelation } from '../../../core/backRelations';
+import { rowsOf } from '../../../core/database';
+import { orderedOptions } from '../../../core/status';
 import { findPagesByTitle } from '../../../core/search';
 import { t } from '../../i18n';
 import { useWorkspace } from '../../workspace';
@@ -9,6 +16,7 @@ import { Popover } from '../Popover';
 import { PageIcon } from '../Sidebar';
 import { ensureOption, setValues } from './data';
 import { Chip } from './PropertyValue';
+import { DateValueField } from './DateProperty';
 
 export type BulkListMode = 'replace' | 'add' | 'remove';
 
@@ -31,7 +39,8 @@ export function resolveBulkValue(current: PropValue, prop: PropDef, action: Bulk
     const mode = action.kind === 'list' ? action.mode : 'replace';
     const keyOf = (item: string) => (prop.type === 'relation' ? item.toLowerCase() : item);
 
-    if (mode === 'replace') return chosen.length ? chosen : null;
+    // a relation that holds one page keeps the newest given
+    if (mode === 'replace') return chosen.length ? limitRelation(prop, chosen) : null;
     if (mode === 'add') {
       const seen = new Set(existing.map(keyOf));
       const merged = [...existing];
@@ -42,7 +51,7 @@ export function resolveBulkValue(current: PropValue, prop: PropDef, action: Bulk
           merged.push(item);
         }
       }
-      return merged.length ? merged : null;
+      return merged.length ? limitRelation(prop, merged) : null;
     }
     const removeKeys = new Set(chosen.map(keyOf));
     const remaining = existing.filter((item) => !removeKeys.has(keyOf(item)));
@@ -53,6 +62,7 @@ export function resolveBulkValue(current: PropValue, prop: PropDef, action: Bulk
 
   switch (prop.type) {
     case 'select':
+    case 'status':
       return action.optionId || null;
     case 'checkbox':
       return action.checked;
@@ -63,8 +73,13 @@ export function resolveBulkValue(current: PropValue, prop: PropDef, action: Bulk
       return Number.isFinite(number) ? number : null;
     }
     case 'date':
+      return isDateValue(action.text) ? action.text.trim() : null;
     case 'url':
+    case 'email':
+    case 'phone':
       return action.text.trim() || null;
+    case 'place':
+      return placeValue(action.text, null);
     case 'text':
       return action.text || null;
     default:
@@ -123,6 +138,15 @@ export function BulkEditBar({
         </button>
         <button
           type="button"
+          className="button small db-bulk-delete"
+          onClick={() => {
+            if (trashRows(selectedRows.map((row) => row.id))) onClear();
+          }}
+        >
+          <Trash2 size={13} /> {t('database.deleteRows')}
+        </button>
+        <button
+          type="button"
           className="icon-button tiny"
           aria-label={t('database.clearSelection')}
           title={t('database.clearSelection')}
@@ -161,7 +185,9 @@ function BulkEditPopover({
   onClose: () => void;
 }) {
   const state = useWorkspace();
-  const editableProps = database.properties.filter((prop) => prop.type !== 'formula');
+  const editableProps = database.properties.filter(
+    (prop) => !isAutomatic(prop.type) && prop.type !== 'files',
+  );
   const [propId, setPropId] = useState<string>(() => editableProps[0]?.id ?? '');
   const prop = editableProps.find((candidate) => candidate.id === propId) ?? editableProps[0] ?? null;
 
@@ -194,6 +220,7 @@ function BulkEditPopover({
       case 'checkbox':
         return true;
       case 'select':
+      case 'status':
         return optionId !== null;
       case 'multiSelect':
       case 'relation':
@@ -201,8 +228,14 @@ function BulkEditPopover({
       case 'number':
         return text.trim() !== '' && Number.isFinite(Number(text));
       case 'date':
+        return isDateValue(text);
       case 'url':
+      case 'place':
         return text.trim().length > 0;
+      case 'email':
+      case 'phone':
+        // the same address or number goes on every row, so a typo is caught before it is
+        return text.trim().length > 0 && validContact(prop.type, text.trim());
       default:
         return text.length > 0;
     }
@@ -251,7 +284,7 @@ function BulkEditPopover({
 
   const renderOptionEditor = (multi: boolean) => {
     const clean = query.trim().toLowerCase();
-    const shown = prop.options.filter((option) => option.name.toLowerCase().includes(clean));
+    const shown = orderedOptions(prop).filter((option) => option.name.toLowerCase().includes(clean));
     const exact = prop.options.some((option) => option.name.toLowerCase() === clean);
     const toggleItem = (id: string) => {
       if (multi) {
@@ -320,11 +353,23 @@ function BulkEditPopover({
   const renderRelationEditor = () => {
     const soleSelectedId = selectedRows.length === 1 ? selectedRows[0]!.id : null;
     const chosen = new Set(items.map((item) => item.toLowerCase()));
-    const found = findPagesByTitle(state, query, 12).filter((page) => page.id !== soleSelectedId);
+    // a relation to one database offers its rows, a relation to any page searches them all
+    const wanted = query.trim().toLowerCase();
+    const found = (
+      prop.relation
+        ? rowsOf(state, prop.relation)
+            .filter((page) => !wanted || displayTitle(page).toLowerCase().includes(wanted))
+            .slice(0, 50)
+        : findPagesByTitle(state, query, 12)
+    ).filter((page) => page.id !== soleSelectedId);
     const toggle = (title: string) => {
       const lower = title.toLowerCase();
       setItems((current) =>
-        chosen.has(lower) ? current.filter((item) => item.toLowerCase() !== lower) : [...current, title],
+        chosen.has(lower)
+          ? current.filter((item) => item.toLowerCase() !== lower)
+          : prop.limit === 1
+            ? [title]
+            : [...current, title],
       );
     };
     return (
@@ -365,6 +410,7 @@ function BulkEditPopover({
   const renderValueEditor = () => {
     switch (prop.type) {
       case 'select':
+      case 'status':
         return renderOptionEditor(false);
       case 'multiSelect':
         return renderOptionEditor(true);
@@ -393,8 +439,18 @@ function BulkEditPopover({
             </button>
           </div>
         );
-      case 'number':
       case 'date':
+        // the same date, with its time and end, goes on every row
+        return (
+          <DateValueField
+            prop={prop}
+            label={t('database.value')}
+            value={text || null}
+            placeholder={t('database.formPickDate')}
+            onChange={(next) => setText(next ?? '')}
+          />
+        );
+      case 'number':
       case 'url':
       case 'text':
       default:
@@ -402,16 +458,17 @@ function BulkEditPopover({
           <input
             className="text-input small"
             data-autofocus
-            type={
-              prop.type === 'number'
-                ? 'number'
-                : prop.type === 'date'
-                  ? 'date'
-                  : prop.type === 'url'
-                    ? 'url'
-                    : 'text'
-            }
+            type={prop.type === 'number' ? 'number' : prop.type === 'url' ? 'url' : 'text'}
+            inputMode={prop.type === 'email' ? 'email' : prop.type === 'phone' ? 'tel' : undefined}
             aria-label={t('database.value')}
+            aria-invalid={(text.trim() !== '' && !validContact(prop.type, text.trim())) || undefined}
+            title={
+              text.trim() && !validContact(prop.type, text.trim())
+                ? prop.type === 'email'
+                  ? t('database.invalidEmail')
+                  : t('database.invalidPhone')
+                : undefined
+            }
             placeholder={t('database.value')}
             value={text}
             onChange={(event) => setText(event.target.value)}

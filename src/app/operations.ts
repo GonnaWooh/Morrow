@@ -1,8 +1,8 @@
 import { docToDocx } from '../core/docx';
 import type { DocxPicture } from '../core/docx';
-import { htmlFileToMarkdown } from './htmlImport';
-import { strFromU8, strToU8, unzipSync, zipSync } from 'fflate';
-import katex from 'katex';
+import { strToU8, zipSync } from 'fflate';
+import { drawIcons, iconsInDoc } from './iconExport';
+import { mathFonts, mathStyles, renderMathHtml, usesMath } from './mathExport';
 import {
   dailyInsertIndex,
   dailyTitle,
@@ -11,24 +11,43 @@ import {
   findJournal,
   JOURNAL_TITLE,
 } from '../core/daily';
-import { fileIdsInDoc, remapFileIds } from '../core/doc';
-import { planArchiveImport } from '../core/importer';
-import type { ArchiveEntry } from '../core/importer';
+import { fileIdsInDoc, isBlankBlock, isBlankDoc, remapFileIds } from '../core/doc';
+import { parseCsv } from '../core/importer';
 import { canvasDoc, emptyCanvas } from '../core/canvas';
+import type { CanvasData, CanvasMode } from '../core/canvas';
+import { mindMap } from '../core/mindmap';
 import type { Command } from '../core/commands';
-import { defaultDatabase } from '../core/database';
-import { displayTitle } from '../core/model';
-import type { FileId, FileMeta, PageId, PageKind, PropValue, Snapshot } from '../core/model';
+import { applyCsvMapping, databaseFromCsv } from '../core/csvMerge';
+import type { CsvTarget } from '../core/csvMerge';
+import { defaultDatabase, fileIdsInProperties, findDatabaseOf, rowsOf } from '../core/database';
+import { displayTitle, isRowTime } from '../core/model';
+import type {
+  DocNode,
+  FileId,
+  FileMeta,
+  PageId,
+  PageKind,
+  PageMeta,
+  PropValue,
+  Snapshot,
+  WorkspaceState,
+} from '../core/model';
 import { databaseFromSubpages, fieldsForMove, releaseRow } from '../core/properties';
-import { buildSite, docToHtml, standalonePage } from '../core/site';
+import { buildSite, commentsHtml, docToHtml, standalonePage } from '../core/site';
+import type { RenderContext } from '../core/site';
 import {
   applyTemplate,
   dailyTemplate,
+  fillExtra,
   fillTemplate,
   findTemplatesPage,
   hasPlaceholder,
+  pagePath,
+  rowFromTemplate,
+  TEMPLATE_FOR,
   TEMPLATES_TITLE,
 } from '../core/templates';
+import { writeProperty } from '../core/vault/pageFile';
 import {
   attachmentNames,
   base64ToBytes,
@@ -36,10 +55,10 @@ import {
   createBackup,
   pageMarkdown,
   parseBackup,
-  planMarkdownImport,
   planRestore,
   referencedFileIds,
   safeFileName,
+  withRestoredFiles,
   workspaceMarkdownFiles,
 } from '../core/portability';
 import type { BackupFile } from '../core/portability';
@@ -49,13 +68,14 @@ import { storeFiles } from './platform/attachments';
 import { desktop } from './platform/desktop';
 import { newId, pickFiles, saveFile, stamp } from './platform/files';
 import { getPreferences, setPreferences } from './platform/preferences';
-import { navigate, openPage, parseRoute } from './router';
+import { activeRoute, navigate, openPage, parseRoute } from './router';
 import type { Route } from './router';
-import { getTabs } from './tabs';
+import { closePeek, getTabs, targetPane } from './tabs';
 import type { PaneId } from './tabs';
-import { dateLocale, t } from './i18n';
-import { confirmAction, setUi, toast } from './ui';
+import { dateLocale, t, tp } from './i18n';
+import { confirmAction, openDialog, setUi, toast } from './ui';
 import { getSession, getState, run, runAll } from './workspace';
+import { noteFavorite } from './favoriteOrder';
 
 export function expandPage(id: PageId | null): void {
   if (!id) return;
@@ -63,26 +83,44 @@ export function expandPage(id: PageId | null): void {
   if (!expanded.includes(id)) setPreferences({ expanded: [...expanded, id] });
 }
 
+// a mind map and handwriting are canvases, shown their own way
+export type NewPageKind = PageKind | CanvasMode;
+
+function newCanvas(kind: NewPageKind): CanvasData | null {
+  if (kind === 'mindmap') return mindMap(newId);
+  if (kind === 'handwriting') return { ...emptyCanvas(), mode: 'handwriting' };
+  return kind === 'canvas' ? emptyCanvas() : null;
+}
+
 export function createPage(
-  options: { parentId?: PageId | null; title?: string; index?: number; open?: boolean; kind?: PageKind } = {},
+  options: {
+    parentId?: PageId | null;
+    title?: string;
+    index?: number;
+    open?: boolean;
+    kind?: NewPageKind;
+  } = {},
 ): PageId | null {
   const id = newId();
   const parentId = options.parentId ?? null;
   const kind = options.kind ?? 'page';
+  const canvas = newCanvas(kind);
   const result = run({
     type: 'page.create',
     id,
     parentId,
     now: Date.now(),
     title: options.title ?? '',
-    kind,
+    kind: canvas ? 'canvas' : (kind as PageKind),
     ...(kind === 'database' ? { database: defaultDatabase(newId) } : {}),
-    ...(kind === 'canvas' ? { doc: canvasDoc(emptyCanvas()) } : {}),
+    ...(canvas ? { doc: canvasDoc(canvas) } : {}),
     ...(options.index !== undefined ? { index: options.index } : {}),
   });
   if (!result.ok) return null;
   expandPage(parentId);
-  if (options.open !== false) {
+  // there is nothing to open in a folder, it is named where it shows
+  if (kind === 'folder') setUi({ renaming: id });
+  else if (options.open !== false) {
     setUi({ focusTitle: id, mobileSidebar: false });
     openPage(id);
   }
@@ -112,7 +150,7 @@ export function movePage(id: PageId, parentId: PageId | null, index?: number): b
 export function turnIntoDatabase(id: PageId): void {
   const state = getState();
   const page = state.pages[id];
-  if (!page || page.kind !== 'page' || page.encrypted || page.dailyDate) return;
+  if (!page || (page.kind !== 'page' && page.kind !== 'folder') || page.encrypted || page.dailyDate) return;
   const now = Date.now();
   const adopted = databaseFromSubpages(state.pages, id, newId, () => defaultDatabase(newId));
   const result = runAll([
@@ -146,8 +184,12 @@ export function turnIntoDatabase(id: PageId): void {
 export function turnIntoPage(id: PageId): void {
   const state = getState();
   const page = state.pages[id];
-  if (!page || page.kind !== 'database' || !page.database) return;
   const now = Date.now();
+  if (page?.kind === 'folder') {
+    if (run({ type: 'page.setKind', id, kind: 'page', now }).ok) openPage(id);
+    return;
+  }
+  if (!page || page.kind !== 'database' || !page.database) return;
   const database = page.database;
   runAll([
     ...childrenOf(state.pages, id).map((row): Command => ({
@@ -169,8 +211,8 @@ export function ensureToday(date = new Date()): PageId | null {
   if (existing) {
     // a note still titled with its date as another language writes it takes the app's language
     const title = dailyTitle(date, dateLocale());
-    const automatic = [undefined, 'en', 'es', 'pt', 'ko', ...(navigator.languages ?? [])].map((locale) =>
-      dailyTitle(date, locale),
+    const automatic = [undefined, 'en', 'es', 'pt', 'ru', 'ko', ...(navigator.languages ?? [])].map(
+      (locale) => dailyTitle(date, locale),
     );
     if (existing.title !== title && automatic.includes(existing.title))
       run({ type: 'page.rename', id: existing.id, title, now: Date.now() });
@@ -309,7 +351,8 @@ export function createTemplatesPage(): PageId | null {
 }
 
 // a template's other properties, its frontmatter and its cover, go to a page made from it. text in them
-// fills in {{date}} and {{title}} like the body does. what the page already has is kept
+// fills in {{date}} and {{title}} like the body does. what the page already has is kept, and what the template
+// says about itself, which database it is for and when it repeats, stays with the template
 function carryTemplateFields(
   pageId: PageId,
   templateId: PageId,
@@ -320,23 +363,21 @@ function carryTemplateFields(
   const template = state.pages[templateId];
   if (!page || !template) return;
   const now = Date.now();
-  const fill = (value: unknown): unknown =>
-    typeof value === 'string' ? fillTemplate(value, values) : Array.isArray(value) ? value.map(fill) : value;
-  const extra = {
-    ...Object.fromEntries(Object.entries(template.extra).map(([key, value]) => [key, fill(value)])),
-    ...page.extra,
-  };
-  // database values only mean something in the same database, a template kept beside its rows
   const parent = page.parentId ? state.pages[page.parentId] : null;
+  // in a database the template's values, kept by the properties' names, become the row's values
+  const row = parent?.database ? rowFromTemplate(parent.database, template, values, newId) : null;
+  const extra = { ...(row ? row.extra : fillExtra(template.extra, values)), ...page.extra };
+  // database values only mean something in the same database, a template kept beside its rows
   const known = new Set(parent?.database?.properties.map((property) => property.id) ?? []);
   const carried = Object.fromEntries(
-    Object.entries(template.properties).filter(
+    Object.entries({ ...row?.properties, ...template.properties }).filter(
       ([key]) => known.has(key) && page.properties[key] === undefined,
     ),
   );
   const properties = { ...carried, ...page.properties };
   const extraChanged = Object.keys(extra).length !== Object.keys(page.extra).length;
   const propertiesChanged = Object.keys(carried).length > 0;
+  if (row?.database && parent) run({ type: 'database.set', id: parent.id, database: row.database, now });
   if (extraChanged || propertiesChanged)
     run({
       type: 'page.setFields',
@@ -406,6 +447,74 @@ export function createFromTemplate(templateId: PageId, parentId: PageId | null):
   return id;
 }
 
+// the commands that make a new row of a database from one of its templates: the template's text, icon, tags
+// and cover, and its values read as the database's properties by their names. options those values name that
+// the database has not seen are added to it. a template called "Standup {{date}}" names the row with the date
+export function templateRowCommands(
+  dbId: PageId,
+  templateId: PageId,
+  options: { id: PageId; date: Date; now: number; title?: string; values?: Record<string, PropValue> },
+): Command[] | null {
+  const state = getState();
+  const template = state.pages[templateId];
+  const database = state.pages[dbId]?.database;
+  if (!template || !database) return null;
+  const { id, date, now } = options;
+  const title =
+    options.title ??
+    (hasPlaceholder(template.title) ? fillTemplate(template.title, { title: '', date }).trim() : '');
+  const values = { title: displayTitle({ title }), date };
+  const row = rowFromTemplate(database, template, values, newId);
+  return [
+    ...(row.database ? [{ type: 'database.set' as const, id: dbId, database: row.database, now }] : []),
+    {
+      type: 'page.create',
+      id,
+      parentId: dbId,
+      now,
+      title,
+      icon: template.icon,
+      tags: template.tags,
+      doc: applyTemplate(state.docs[templateId] ?? { type: 'doc', content: [{ type: 'paragraph' }] }, values),
+      properties: { ...row.properties, ...options.values },
+    },
+    ...(Object.keys(row.extra).length
+      ? [{ type: 'page.setFields' as const, id, extra: row.extra, now }]
+      : []),
+    ...(template.cover ? [{ type: 'page.setCover' as const, id, cover: template.cover, now }] : []),
+  ];
+}
+
+// a new row of a database made from one of its templates, in one step that one undo takes back
+export function createRowFromTemplate(
+  dbId: PageId,
+  templateId: PageId,
+  values: Record<string, PropValue> = {},
+): PageId | null {
+  commitEditors();
+  const id = newId();
+  const commands = templateRowCommands(dbId, templateId, { id, date: new Date(), now: Date.now(), values });
+  return commands && runAll(commands).ok ? id : null;
+}
+
+// a new template for a database's rows, empty and opened to be written. it names the database by its path
+export function newDatabaseTemplate(dbId: PageId): PageId | null {
+  const state = getState();
+  if (!state.pages[dbId]?.database) return null;
+  const container = findTemplatesPage(state)?.id ?? createTemplatesPageQuietly();
+  if (!container) return null;
+  const id = newId();
+  const now = Date.now();
+  const result = runAll([
+    { type: 'page.create', id, parentId: container, now },
+    { type: 'page.setFields', id, extra: { [TEMPLATE_FOR]: `[[${pagePath(getState(), dbId)}]]` }, now },
+  ]);
+  if (!result.ok) return null;
+  setUi({ focusTitle: id, mobileSidebar: false });
+  openPage(id);
+  return id;
+}
+
 // copies a page into the templates page so new pages can start from it
 export function saveAsTemplate(id: PageId): void {
   const state = getState();
@@ -424,10 +533,25 @@ export function saveAsTemplate(id: PageId): void {
     tags: page.tags,
     doc: state.docs[id] ?? { type: 'doc', content: [{ type: 'paragraph' }] },
   });
-  // the template keeps the page's other properties and cover as they are, filled in when it's used
+  // the template keeps the page's other properties and cover as they are, filled in when it's used. a
+  // database's row keeps its values by their names too, and which database it is for
+  const parent = page.parentId ? state.pages[page.parentId] : undefined;
+  const rowValues = parent?.database
+    ? Object.fromEntries(
+        parent.database.properties.flatMap((prop) => {
+          // a row made from the template is made then, not when this one was
+          if (isRowTime(prop.type)) return [];
+          const written = writeProperty(prop, page.properties[prop.id]);
+          return written === undefined ? [] : [[prop.name, written]];
+        }),
+      )
+    : {};
+  const extra = parent?.database
+    ? { ...page.extra, ...rowValues, [TEMPLATE_FOR]: `[[${pagePath(state, parent.id)}]]` }
+    : page.extra;
   if (result.ok) {
     const now = Date.now();
-    if (Object.keys(page.extra).length) run({ type: 'page.setFields', id: copy, extra: page.extra, now });
+    if (Object.keys(extra).length) run({ type: 'page.setFields', id: copy, extra, now });
     if (page.cover) run({ type: 'page.setCover', id: copy, cover: page.cover, now });
   }
   if (result.ok)
@@ -445,11 +569,12 @@ export function revealPage(id: PageId): void {
   if (path !== null) void desktop?.vault?.reveal(path);
 }
 
-// the sides of the open tab that show something, a split tab has two
+// the sides of the open tab that show something, a split tab has two. the window over them comes first
 function panesShowing(match: (route: Route) => boolean): PaneId[] {
   const { tabs, active } = getTabs();
   const side = tabs.find((tab) => tab.id === active)?.side;
   const panes: PaneId[] = [];
+  if (targetPane() === 'peek' && match(activeRoute())) panes.push('peek');
   if (match(parseRoute(window.location.hash))) panes.push('main');
   if (side && match(parseRoute(side.hash))) panes.push('side');
   return panes;
@@ -466,7 +591,9 @@ export function trashPage(id: PageId): void {
   );
   const result = run({ type: 'page.trash', id, now: Date.now() });
   if (!result.ok) return;
+  if (affected[0] === 'peek') closePeek();
   for (const pane of affected) {
+    if (pane === 'peek') continue;
     if (page.parentId && !isEffectivelyTrashed(result.value.pages, page.parentId))
       navigate({ name: 'page', id: page.parentId, find: null }, { pane });
     else navigate({ name: 'home' }, { pane });
@@ -476,10 +603,28 @@ export function trashPage(id: PageId): void {
       label: t('toasts.undo'),
       run: () => {
         const restored = run({ type: 'page.restore', id });
-        if (restored.ok) for (const pane of affected) navigate({ name: 'page', id, find: null }, { pane });
+        if (!restored.ok) return;
+        for (const pane of affected)
+          if (pane !== 'peek') navigate({ name: 'page', id, find: null }, { pane });
       },
     },
   });
+}
+
+// rows picked in a database moved to the trash together, one undo brings them all back
+export function trashRows(ids: PageId[]): boolean {
+  const live = ids.filter((id) => getState().pages[id] && !getState().pages[id]!.trashedAt);
+  if (!live.length) return false;
+  const now = Date.now();
+  const result = runAll(live.map((id) => ({ type: 'page.trash' as const, id, now })));
+  if (!result.ok) return false;
+  toast(tp('toasts.rowsMovedToTrash', live.length), {
+    action: {
+      label: t('toasts.undo'),
+      run: () => void runAll(live.map((id) => ({ type: 'page.restore' as const, id }))),
+    },
+  });
+  return true;
 }
 
 export function restorePage(id: PageId): void {
@@ -532,10 +677,19 @@ export function emptyTrash(count: number): void {
   });
 }
 
-// the images and files the pages hold
+// the images and files the pages hold, in their words and in a row's files properties
 function filesOf(ids: PageId[]): Set<FileId> {
-  const docs = getState().docs;
-  return new Set(ids.flatMap((id) => (docs[id] ? fileIdsInDoc(docs[id]) : [])));
+  const state = getState();
+  return new Set(
+    ids.flatMap((id) => {
+      const page = state.pages[id];
+      const doc = state.docs[id];
+      return [
+        ...(doc ? fileIdsInDoc(doc) : []),
+        ...(page ? fileIdsInProperties(page.properties, findDatabaseOf(state, page)?.database) : []),
+      ];
+    }),
+  );
 }
 
 // once pages are deleted for good, the files only they used are deleted from the attachments folder too.
@@ -560,8 +714,12 @@ async function removeFilesLeftBehind(files: Set<FileId>): Promise<void> {
 async function usedFileIds(): Promise<Set<FileId>> {
   const session = getSession();
   const used = new Set([...referencedFileIds(getState())].map((id) => session.currentFileId(id)));
+  const state = getState();
   for (const snapshot of await session.allSnapshots()) {
-    for (const id of fileIdsInDoc(snapshot.doc)) used.add(session.currentFileId(id));
+    const page = state.pages[snapshot.pageId];
+    const database = page ? findDatabaseOf(state, page)?.database : null;
+    for (const id of [...fileIdsInDoc(snapshot.doc), ...fileIdsInProperties(snapshot.properties, database)])
+      used.add(session.currentFileId(id));
   }
   return used;
 }
@@ -603,7 +761,9 @@ export function setArchived(id: PageId, archived: boolean): void {
 
 export function toggleFavorite(id: PageId): void {
   const page = getState().pages[id];
-  if (page) run({ type: 'page.setFavorite', id, favorite: !page.favorite });
+  if (!page) return;
+  run({ type: 'page.setFavorite', id, favorite: !page.favorite });
+  void noteFavorite(id, !page.favorite);
 }
 
 async function fileIndex(): Promise<Record<FileId, FileMeta>> {
@@ -670,16 +830,36 @@ export async function exportPageHtml(id: PageId): Promise<void> {
     if (file)
       pictures.set(fileId, `data:${file.meta.type};base64,${bytesToBase64(new Uint8Array(file.data))}`);
   }
-  const body = docToHtml(doc, {
+  const renderIcon = await drawIcons([page.icon, ...iconsInDoc(doc)]);
+  const context: RenderContext = {
     titleOf: (other) => (state.pages[other] ? displayTitle(state.pages[other]!) : null),
-    // other pages are not in the file, their links stay as their names
-    href: () => null,
+    // other pages are not in the file, a link to one goes to the file it would be exported to beside this one
+    href: (other) =>
+      state.pages[other] && !state.pages[other]!.encrypted && !isEffectivelyTrashed(state.pages, other)
+        ? `${encodeURIComponent(safeFileName(displayTitle(state.pages[other]!)))}.html`
+        : null,
     assetPath: (fileId) => pictures.get(fileId) ?? '',
-    renderMath: (latex, display) =>
-      katex.renderToString(latex, { output: 'mathml', displayMode: display, throwOnError: false }),
-  });
+    renderMath: renderMathHtml,
+    renderIcon,
+    toFile: true,
+  };
+  const body = docToHtml(doc, context);
+  const comments = commentsHtml(doc, context);
   const title = displayTitle(page);
-  const html = standalonePage(title, body);
+  let styles = '';
+  if (usesMath(body + comments)) {
+    const fonts = await mathFonts();
+    styles = mathStyles(
+      (name) => `data:font/woff2;base64,${bytesToBase64(fonts.get(name) ?? new Uint8Array())}`,
+    );
+  }
+  const html = standalonePage(title, body, {
+    font: getPreferences().font,
+    icon: page.icon,
+    renderIcon,
+    styles,
+    comments,
+  });
   saveFile(`${safeFileName(title)}.html`, html, 'text/html;charset=utf-8');
 }
 
@@ -761,6 +941,19 @@ export async function exportPagePdf(id: PageId): Promise<void> {
   // nothing selected or focused shows up on paper
   if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
   window.getSelection()?.removeAllRanges();
+  // nor the spellchecker's red underlines, which go once spelling is off and come back after
+  const checked = Array.from(
+    document.querySelectorAll<HTMLElement>('[spellcheck], [contenteditable="true"], input, textarea'),
+  ).map((element) => [element, element.getAttribute('spellcheck')] as const);
+  const spelling = root.spellcheck;
+  root.spellcheck = false;
+  for (const [element] of checked) element.spellcheck = false;
+  // the page's title names the pdf itself, its bookmarks are the headings under it
+  const titles = document.querySelectorAll('.page-title-heading');
+  for (const title of titles) title.setAttribute('role', 'presentation');
+  const windowTitle = document.title;
+  document.title = displayTitle(page);
+  await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
   try {
     const result = await desktop.exportPdf(displayTitle(page));
     if (result.ok) toast(t('toasts.pdfSaved', { filename: result.path.split(/[\\/]/).pop() ?? 'PDF' }));
@@ -768,6 +961,13 @@ export async function exportPagePdf(id: PageId): Promise<void> {
   } finally {
     root.classList.remove('is-printing');
     delete root.dataset.printPane;
+    document.title = windowTitle;
+    for (const title of titles) title.removeAttribute('role');
+    root.spellcheck = spelling;
+    for (const [element, was] of checked) {
+      if (was === null) element.removeAttribute('spellcheck');
+      else element.setAttribute('spellcheck', was);
+    }
     if (theme) root.dataset.theme = theme;
     root.style.colorScheme = scheme;
   }
@@ -775,9 +975,16 @@ export async function exportPagePdf(id: PageId): Promise<void> {
 
 async function backupFiles(includeAttachments = true): Promise<BackupFile[]> {
   if (!includeAttachments) return [];
-  const ids = referencedFileIds(getState());
+  const state = getState();
+  const ids = referencedFileIds(state);
   for (const snapshot of await getSession().allSnapshots()) {
-    for (const fileId of fileIdsInDoc(snapshot.doc)) ids.add(fileId);
+    const page = state.pages[snapshot.pageId];
+    const database = page ? findDatabaseOf(state, page)?.database : null;
+    for (const fileId of [
+      ...fileIdsInDoc(snapshot.doc),
+      ...fileIdsInProperties(snapshot.properties, database),
+    ])
+      ids.add(fileId);
   }
   const files: BackupFile[] = [];
   for (const id of ids) {
@@ -827,15 +1034,27 @@ export async function publishSite(rootId: PageId | null = null): Promise<void> {
       ? (location.split(/[\\/]/).filter(Boolean).pop() ?? 'Morrow')
       : 'Morrow';
   try {
+    const shown = (root ? [root, ...descendantsOf(state.pages, root.id)] : livePages(state.pages)).filter(
+      (page) => !page.encrypted,
+    );
+    const renderIcon = await drawIcons(
+      shown.flatMap((page) => [page.icon, ...iconsInDoc(state.docs[page.id])]),
+    );
     const site = buildSite(state, {
+      font: getPreferences().font,
       rootId,
       title,
-      // mathml shows formulas in every current browser without shipping fonts
-      renderMath: (latex, display) =>
-        katex.renderToString(latex, { output: 'mathml', displayMode: display, throwOnError: false }),
+      renderMath: renderMathHtml,
+      renderIcon,
     });
     const folder = safeFileName(title);
     const entries: Record<string, Uint8Array> = {};
+    // formulas bring katex's stylesheet into the site's, and its fonts beside it
+    if (site.files.some((file) => usesMath(file.content))) {
+      const style = site.files.find((file) => file.path === 'style.css')!;
+      style.content += mathStyles((name) => `katex/${name}`);
+      for (const [name, bytes] of await mathFonts()) entries[`${folder}/katex/${name}`] = bytes;
+    }
     for (const file of site.files) entries[`${folder}/${file.path}`] = strToU8(file.content);
     for (const [fileId, path] of site.assets) {
       const file = await getSession().getFile(fileId);
@@ -852,101 +1071,193 @@ export async function publishSite(rootId: PageId | null = null): Promise<void> {
   }
 }
 
-const MAX_IMPORT_BYTES = 500 * 1024 * 1024;
+// what is read whole has to fit in memory. a zip on a computer is not, see importFiles
+export const MAX_IMPORT_BYTES = 500 * 1024 * 1024;
 
-// notion exports sometimes wrap their parts in further zips
-function unzipAll(data: Uint8Array, depth = 0): ArchiveEntry[] {
-  const entries: ArchiveEntry[] = [];
-  for (const [path, bytes] of Object.entries(unzipSync(data))) {
-    if (path.endsWith('/')) continue;
-    if (/\.zip$/i.test(path) && depth < 2) entries.push(...unzipAll(bytes, depth + 1));
-    else entries.push({ path, data: bytes });
-  }
-  return entries;
-}
-
-function plural(count: number, word: string): string {
-  return `${count} ${word}${count === 1 ? '' : 's'}`;
-}
-
-function message(error: unknown): string {
+export function message(error: unknown): string {
   return error instanceof Error ? error.message : 'unknown error';
 }
 
-export async function importMarkdown(parentId: PageId | null = null): Promise<void> {
-  const picked = await pickFiles(
-    '.md,.markdown,.mdown,.txt,.html,.htm,.zip,text/markdown,text/plain,text/html,application/zip',
-    true,
-  );
-  if (picked.length === 0) return;
-  const tooLarge = picked.filter((file) => file.size > MAX_IMPORT_BYTES);
-  const files = picked.filter((file) => file.size <= MAX_IMPORT_BYTES);
-  try {
-    const entries: ArchiveEntry[] = [];
-    const texts: Array<{ name: string; text: string }> = [];
-    for (const file of files) {
-      if (/\.zip$/i.test(file.name)) entries.push(...unzipAll(new Uint8Array(await file.arrayBuffer())));
-      // html pages come in as the markdown they say, named the same
-      else if (/\.html?$/i.test(file.name))
-        texts.push({
-          name: file.name.replace(/\.html?$/i, '.md'),
-          text: htmlFileToMarkdown(await file.text(), file.name.replace(/\.html?$/i, '')),
-        });
-      else texts.push({ name: file.name, text: await file.text() });
-    }
-    // html pages in a zip, such as notion's html export, are read as markdown beside the files they use
-    for (const [index, entry] of entries.entries()) {
-      if (!/\.html?$/i.test(entry.path)) continue;
-      const name = entry.path
-        .split('/')
-        .pop()!
-        .replace(/\.html?$/i, '');
-      entries[index] = {
-        path: entry.path.replace(/\.html?$/i, '.md'),
-        data: strToU8(htmlFileToMarkdown(strFromU8(entry.data), name)),
-      };
-    }
-    if (entries.length === 0 && texts.length === 0) throw new Error(t('toasts.importTooLarge'));
-    const state = getState();
-    const now = Date.now();
-    const archive = entries.length ? planArchiveImport(state, entries, parentId, newId, now) : null;
-    const loose = texts.length ? planMarkdownImport(state, texts, parentId, newId, now) : null;
-    // attachments are saved first so no imported page points at a file that is not stored
-    const fileIds = new Map<string, string>();
-    if (archive && archive.files.length > 0) {
-      const stored = await getSession().addFiles(
-        archive.files.map((file) => ({ meta: file.meta, data: file.data.slice().buffer as ArrayBuffer })),
-      );
-      if (!stored.ok) throw new Error(stored.error);
-      archive.files.forEach((file, index) => fileIds.set(file.meta.id, stored.value[index]!.id));
-    }
-    const pages = [...(archive?.pages ?? []), ...(loose?.pages ?? [])];
-    if (pages.length === 0) throw new Error(t('toasts.noMarkdownFound'));
-    const docs = Object.fromEntries(
-      Object.entries({ ...archive?.docs, ...loose?.docs }).map(([id, doc]) => [
-        id,
-        remapFileIds(doc, fileIds),
-      ]),
-    );
-    const result = run({ type: 'pages.insert', pages, docs });
-    if (!result.ok) return;
-    expandPage(parentId);
-    const notes = [
-      tooLarge.length ? `${plural(tooLarge.length, 'file')} too large` : '',
-      archive?.files.length ? plural(archive.files.length, 'attachment') : '',
-      ...(archive?.problems ?? []),
-    ].filter(Boolean);
-    const notesStr = notes.length ? ` (${notes.join(', ')})` : '';
-    toast(
-      pages.length === 1
-        ? t('toasts.importedSingle', { notes: notesStr })
-        : t('toasts.importedPlural', { count: pages.length, notes: notesStr }),
-    );
-    const top = pages.filter((page) => page.parentId === parentId);
-    if (top.length === 1) openPage(top[0]!.id);
-  } catch (error) {
-    toast(t('toasts.importFailed', { error: message(error) }), { tone: 'error' });
+// a csv has at most this many of its lines read, so a huge file can't stall the app
+const MAX_CSV_ROWS = 5000;
+
+export interface CsvFile {
+  fileName: string;
+  lines: string[][];
+  // how many lines were past the most that are read
+  dropped: number;
+}
+
+// a picked csv's lines, or null once a toast has said why there is nothing to read
+async function readCsvFile(file: Pick<File, 'name' | 'size' | 'text'>): Promise<CsvFile | null> {
+  if (file.size > MAX_IMPORT_BYTES) {
+    toast(t('toasts.importTooLarge'), { tone: 'error' });
+    return null;
   }
+  const lines = parseCsv(await file.text());
+  if (lines.length === 0) {
+    toast(t('toasts.csvEmpty'), { tone: 'error' });
+    return null;
+  }
+  // the first line is most often the names of the columns
+  const kept = lines.slice(0, MAX_CSV_ROWS + 1);
+  return { fileName: file.name, lines: kept, dropped: lines.length - kept.length };
+}
+
+// whether the rows of a csv can go on a page itself: into a database, or on an ordinary page as a database shown
+// there. the text of a locked page can't be added to
+export function takesCsv(page: PageMeta | undefined): boolean {
+  return page?.kind === 'database' ? page.database !== null : page?.kind === 'page' && !page.encrypted;
+}
+
+// asks for a csv's columns to be mapped. on a page that has something on it already it first asks whether the
+// rows go there or on a page of their own, the way notion does
+export async function importCsv(
+  file: Pick<File, 'name' | 'size' | 'text'>,
+  pageId: PageId | null,
+): Promise<void> {
+  const csv = await readCsvFile(file);
+  if (!csv) return;
+  commitEditors();
+  const state = getState();
+  const page = pageId ? state.pages[pageId] : undefined;
+  const open = (here: boolean) => openDialog({ kind: 'csv', ...csv, into: { pageId, here } });
+  if (!page || !takesCsv(page)) return open(false);
+  const started =
+    page.kind === 'database' ? rowsOf(state, page.id).length > 0 : !isBlankDoc(state.docs[page.id]);
+  if (!started) return open(true);
+  confirmAction({
+    title: t('csvImport.askTitle'),
+    body: t(page.kind === 'database' ? 'csvImport.askDatabase' : 'csvImport.askPage', {
+      page: displayTitle(page),
+    }),
+    confirmLabel: t('csvImport.askNew'),
+    onConfirm: () => open(false),
+    other: { label: t('csvImport.askHere'), run: () => open(true) },
+  });
+}
+
+// the rows of a csv added to a database, once its columns are mapped to the database's properties
+export async function importCsvIntoDatabase(dbId: PageId): Promise<void> {
+  const page = getState().pages[dbId];
+  if (page?.kind !== 'database' || !page.database) return;
+  const [file] = await pickFiles('.csv,text/csv', false);
+  if (file) await importCsv(file, dbId);
+}
+
+// the mapped rows of a csv added to a database. with matchByName a line naming a row the database has fills
+// that row instead, and a cell left empty keeps what the row had
+export function mergeCsvIntoDatabase(
+  dbId: PageId,
+  header: string[],
+  rows: string[][],
+  mapping: CsvTarget[],
+  matchByName: boolean,
+): boolean {
+  const state = getState();
+  const page = state.pages[dbId];
+  if (page?.kind !== 'database' || !page.database) return false;
+  const merged = applyCsvMapping(
+    page.database,
+    header,
+    rows,
+    mapping,
+    newId,
+    matchByName ? rowsOf(state, dbId) : [],
+  );
+  const now = Date.now();
+  const last = childrenOf(state.pages, dbId).length;
+  const updates = merged.updates.filter((update) => Object.keys(update.values).length > 0);
+  // the database's file is only written when a column added a property or an option to it
+  const grew = JSON.stringify(merged.database) !== JSON.stringify(page.database);
+  const commands: Command[] = [
+    ...(grew ? [{ type: 'database.set', id: dbId, database: merged.database, now } as const] : []),
+    ...merged.rows.map((row, index): Command => ({
+      type: 'page.create',
+      id: newId(),
+      parentId: dbId,
+      now,
+      title: row.title,
+      properties: row.values,
+      index: last + index,
+    })),
+    ...updates.map((update): Command => ({
+      type: 'page.setProperties',
+      id: update.id,
+      values: update.values,
+      now,
+    })),
+  ];
+  // lines that only name rows already holding what they say change nothing, not even the undo history
+  if (commands.length > 0 && !runAll(commands).ok) return false;
+  const database = displayTitle(page);
+  toast(
+    merged.updates.length
+      ? t('toasts.csvMerged', { added: merged.rows.length, updated: updates.length, database })
+      : t('toasts.csvImported', { count: merged.rows.length, database }),
+  );
+  return true;
+}
+
+// where a page made beside another goes: in the same place, or beside the database when the other is one of its rows
+export function besidePage(pages: WorkspaceState['pages'], pageId: PageId | null): PageId | null {
+  let parentId = pageId ? (pages[pageId]?.parentId ?? null) : null;
+  while (parentId && pages[parentId]?.kind === 'database') parentId = pages[parentId]!.parentId;
+  return parentId;
+}
+
+// a csv as a database of its own, named after its file, its columns mapped to new properties. it goes under
+// parentId, or is shown at the end of the page given as on, which is then the one it is under
+export function importCsvAsDatabase(
+  place: { parentId: PageId | null } | { on: PageId },
+  title: string,
+  header: string[],
+  rows: string[][],
+  mapping: CsvTarget[],
+): PageId | null {
+  const on = 'on' in place ? place.on : null;
+  const parentId = 'on' in place ? place.on : place.parentId;
+  // what is being written on the page is kept, the database goes after it
+  commitEditors();
+  const below = on ? (getState().docs[on]?.content ?? []) : [];
+  const last = below[below.length - 1];
+  const made = databaseFromCsv(header, rows, mapping, newId);
+  const id = newId();
+  const now = Date.now();
+  const link: DocNode = { type: 'pageLink', attrs: { id, label: title, embed: true } };
+  const content: DocNode[] = [
+    ...(last && isBlankBlock(last) ? below.slice(0, -1) : below),
+    { type: 'paragraph', content: [link] },
+    { type: 'paragraph' },
+  ];
+  const shown: Command[] = on ? [{ type: 'page.setDoc', id: on, doc: { type: 'doc', content }, now }] : [];
+  const result = runAll([
+    {
+      type: 'page.create',
+      id,
+      parentId,
+      now,
+      title,
+      kind: 'database',
+      database: made.database,
+      index: childrenOf(getState().pages, parentId).length,
+    },
+    ...made.rows.map((row, index): Command => ({
+      type: 'page.create',
+      id: newId(),
+      parentId: id,
+      now,
+      title: row.title,
+      properties: row.values,
+      index,
+    })),
+    ...shown,
+  ]);
+  if (!result.ok) return null;
+  expandPage(parentId);
+  openPage(on ?? id);
+  toast(t('toasts.csvImported', { count: made.rows.length, database: displayTitle({ title }) }));
+  return id;
 }
 
 export async function restoreBackup(): Promise<void> {
@@ -978,7 +1289,8 @@ export async function restoreBackup(): Promise<void> {
       const docs = Object.fromEntries(
         Object.entries(plan.docs).map(([id, doc]) => [id, remapFileIds(doc, fileIds)]),
       );
-      const result = run({ type: 'pages.insert', pages: plan.pages, docs });
+      const pages = withRestoredFiles(plan.pages, getState(), fileIds);
+      const result = run({ type: 'pages.insert', pages, docs });
       if (!result.ok) return;
     }
     const notes = [

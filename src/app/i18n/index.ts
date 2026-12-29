@@ -2,6 +2,7 @@ import { getPreferences, usePreferences } from '../platform/preferences';
 import { en } from './locales/en';
 import { es } from './locales/es';
 import { pt } from './locales/pt';
+import { ru } from './locales/ru';
 import { ko } from './locales/ko';
 import type { SupportedLocale, TranslationKey, TranslationParams, TranslationSchema } from './types';
 
@@ -11,6 +12,7 @@ const dictionaries: Record<SupportedLocale, TranslationSchema> = {
   en,
   es,
   pt,
+  ru,
   ko,
 };
 

@@ -6,6 +6,7 @@
 #[cfg(desktop)]
 mod acp;
 mod ai;
+mod archive;
 mod background;
 mod cloud;
 #[cfg(target_os = "android")]
@@ -13,6 +14,7 @@ mod device;
 mod mcp;
 mod native;
 mod paths;
+mod search;
 mod spell;
 mod sync;
 mod updates;
@@ -21,6 +23,7 @@ mod vault;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 use tauri::ipc::{InvokeBody, Request, Response};
 use tauri::{
     AppHandle, Emitter, Manager, Runtime, WebviewUrl, WebviewWindow, WebviewWindowBuilder,
@@ -40,6 +43,9 @@ const LIGHT: tauri::window::Color = tauri::window::Color(0xf8, 0xf8, 0xf7, 0xff)
 const DARK: tauri::window::Color = tauri::window::Color(0x20, 0x20, 0x20, 0xff);
 
 static READY_TO_CLOSE: AtomicBool = AtomicBool::new(false);
+
+// a file of a vault the system asked morrow to open, until the interface takes it: the vault and the path in it
+static OPENED: Mutex<Option<(String, String)>> = Mutex::new(None);
 
 type Res<T> = Result<T, String>;
 
@@ -109,6 +115,52 @@ fn allow_frame(url: String) -> bool {
         .unwrap_or_else(|poison| poison.into_inner())
         .insert(site);
     true
+}
+
+// whether a website lets itself be shown inside another page. many say no with x-frame-options or the
+// frame-ancestors of their content security policy, and a frame of one shows only an error, so the page shows
+// a card that opens it in the browser instead. a site that can't be reached is tried in the frame anyway
+#[tauri::command]
+async fn frame_allowed(url: String) -> bool {
+    if site_of(&url).is_none() {
+        return false;
+    }
+    let Ok(client) = reqwest::Client::builder()
+        .user_agent(concat!(
+            "Mozilla/5.0 (compatible; Morrow/",
+            env!("CARGO_PKG_VERSION"),
+            ")"
+        ))
+        .timeout(std::time::Duration::from_secs(8))
+        .build()
+    else {
+        return true;
+    };
+    let Ok(response) = client.get(&url).header("accept", "text/html").send().await else {
+        return true;
+    };
+    let headers = response.headers();
+    let refused_by_options = headers
+        .get_all("x-frame-options")
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .any(|value| {
+            let value = value.trim().to_ascii_lowercase();
+            value == "deny" || value == "sameorigin"
+        });
+    let refused_by_policy = headers
+        .get_all("content-security-policy")
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(';'))
+        .filter_map(|directive| {
+            let directive = directive.trim().to_ascii_lowercase();
+            directive
+                .strip_prefix("frame-ancestors")
+                .map(|sources| sources.trim().to_string())
+        })
+        .any(|sources| !sources.split_whitespace().any(|source| source == "*"));
+    !(refused_by_options || refused_by_policy)
 }
 
 // the quick capture box, made the first time and kept hidden between notes. it shows the same app as the
@@ -251,9 +303,12 @@ fn set_background_settings<R: Runtime>(app: AppHandle<R>, settings: BackgroundSe
     Ok(())
 }
 
-fn is_web_url(url: &str) -> bool {
+// addresses handed to the system: web pages to the browser, mailto: to the mail app and tel: to the call app
+fn is_external_url(url: &str) -> bool {
     let lower = url.to_ascii_lowercase();
-    lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("mailto:")
+    ["http://", "https://", "mailto:", "tel:"]
+        .iter()
+        .any(|scheme| lower.starts_with(scheme))
 }
 
 // blocking work, files above all, runs off the threads that answer the interface
@@ -261,6 +316,39 @@ async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) 
     tauri::async_runtime::spawn_blocking(work)
         .await
         .map_err(|error| error.to_string())
+}
+
+// the markdown file among the arguments morrow was started with, which is how windows and linux open one
+#[cfg(desktop)]
+fn file_in(args: impl Iterator<Item = String>, cwd: &Path) -> Option<PathBuf> {
+    args.filter(|arg| !arg.starts_with('-'))
+        .map(|arg| cwd.join(arg))
+        .find(|path| {
+            path.extension()
+                .is_some_and(|kind| kind.eq_ignore_ascii_case("md"))
+                && path.is_file()
+        })
+        .and_then(|path| dunce::canonicalize(path).ok())
+}
+
+// a file of a vault opens in the window that is there. any other gets a morrow of its own, which reads only it
+#[cfg(desktop)]
+fn open_given<R: Runtime>(app: &AppHandle<R>, file: &Path) {
+    if let Some(place) = vault::vault_of(file) {
+        if let Ok(mut opened) = OPENED.lock() {
+            *opened = Some(place);
+        }
+        to_window(app, "morrow:opened", ());
+        bring_forward(app);
+    } else if let Ok(program) = std::env::current_exe() {
+        let _ = std::process::Command::new(program).arg(file).spawn();
+    }
+}
+
+#[tauri::command]
+fn take_opened() -> Option<Value> {
+    let (vault, path) = OPENED.lock().ok()?.take()?;
+    Some(json!({ "vault": vault, "path": path }))
 }
 
 // ---- the app
@@ -356,7 +444,7 @@ fn set_zoom<R: Runtime>(window: WebviewWindow<R>, factor: f64) {
 
 #[tauri::command]
 fn open_external<R: Runtime>(app: AppHandle<R>, url: String) {
-    if is_web_url(&url) {
+    if is_external_url(&url) {
         let _ = app.opener().open_url(url, None::<&str>);
     }
 }
@@ -509,11 +597,17 @@ fn read_pasted_file(src: &str) -> Res<Response> {
     ))
 }
 
-// a picture pasted from the web or another app is saved into the vault, so it stays when its link expires.
-// the start of a web page, for the title and description a bookmark or a link mention shows. only asked
-// for when a link is turned into one, opening a page never contacts anyone
+// the start of a web page, for the title and description a bookmark or a link mention shows and the icon its site
+// names, with the address it came from in the end. asked for when a link is turned into one, and for the icons of
+// a page's links unless websites wait for a click in settings
+#[derive(serde::Serialize)]
+struct PageHead {
+    url: String,
+    html: String,
+}
+
 #[tauri::command]
-async fn fetch_page_head(url: String) -> Res<String> {
+async fn fetch_page_head(url: String) -> Res<PageHead> {
     let lower = url.to_ascii_lowercase();
     if !lower.starts_with("https://") && !lower.starts_with("http://") {
         return Err("Not allowed.".into());
@@ -541,6 +635,7 @@ async fn fetch_page_head(url: String) -> Res<String> {
     if !response.status().is_success() || !html {
         return Err("Not a page.".into());
     }
+    let url = response.url().to_string();
     // the head is near the top, the rest of a long page is never read
     let mut bytes = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(|error| error.to_string())? {
@@ -549,7 +644,65 @@ async fn fetch_page_head(url: String) -> Res<String> {
             break;
         }
     }
-    Ok(String::from_utf8_lossy(&bytes).into_owned())
+    Ok(PageHead {
+        url,
+        html: String::from_utf8_lossy(&bytes).into_owned(),
+    })
+}
+
+// a button's webhook step, sent only when the button is clicked. json goes as json, anything else as text,
+// and the answer is never read past its status
+#[tauri::command]
+async fn post_webhook(url: String, body: String) -> Res<u16> {
+    if !webhook_allowed(&url) {
+        return Err("Not allowed.".into());
+    }
+    if body.len() > 256 * 1024 {
+        return Err("Too long.".into());
+    }
+    let json = serde_json::from_str::<serde_json::Value>(&body).is_ok();
+    let client = reqwest::Client::builder()
+        .user_agent(concat!("Morrow/", env!("CARGO_PKG_VERSION")))
+        .timeout(std::time::Duration::from_secs(15))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|error| error.to_string())?;
+    let response = client
+        .post(&url)
+        .header(
+            "content-type",
+            if json {
+                "application/json"
+            } else {
+                "text/plain; charset=utf-8"
+            },
+        )
+        .body(body)
+        .send()
+        .await
+        .map_err(|error| error.to_string())?;
+    let status = response.status();
+    if !status.is_success() {
+        return Err(format!("The server answered {}.", status.as_u16()));
+    }
+    Ok(status.as_u16())
+}
+
+fn webhook_allowed(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    (lower.starts_with("https://") || lower.starts_with("http://")) && url.len() <= 2000
+}
+
+// what a picture is, told by its first bytes, for servers that send an icon as plain bytes or as text
+fn picture_type(bytes: &[u8]) -> Option<&'static str> {
+    match bytes {
+        [0x89, b'P', b'N', b'G', ..] => Some("image/png"),
+        [0xff, 0xd8, 0xff, ..] => Some("image/jpeg"),
+        [b'G', b'I', b'F', b'8', ..] => Some("image/gif"),
+        [b'R', b'I', b'F', b'F', _, _, _, _, b'W', b'E', b'B', b'P', ..] => Some("image/webp"),
+        [0, 0, 1, 0, ..] => Some("image/x-icon"),
+        _ => None,
+    }
 }
 
 // fetched here rather than in the page, which most image hosts would refuse
@@ -562,14 +715,16 @@ async fn fetch_image(url: String) -> Res<Response> {
     }
     let client = reqwest::Client::builder()
         .user_agent(concat!("Morrow/", env!("CARGO_PKG_VERSION")))
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .read_timeout(std::time::Duration::from_secs(30))
         .build()
         .map_err(|error| error.to_string())?;
-    let response = client
+    let mut response = client
         .get(&url)
         .send()
         .await
         .map_err(|error| error.to_string())?;
-    let kind = response
+    let named = response
         .headers()
         .get("content-type")
         .and_then(|value| value.to_str().ok())
@@ -579,20 +734,138 @@ async fn fetch_image(url: String) -> Res<Response> {
         .unwrap_or_default()
         .trim()
         .to_ascii_lowercase();
-    if !response.status().is_success() || !kind.starts_with("image/") {
+    if !response.status().is_success() {
         return Err("Not a picture.".into());
     }
     if response.content_length().unwrap_or(0) as usize > MAX_PASTED_IMAGE_BYTES {
         return Err("Too large.".into());
     }
-    let bytes = response.bytes().await.map_err(|error| error.to_string())?;
-    if bytes.len() > MAX_PASTED_IMAGE_BYTES {
-        return Err("Too large.".into());
+    let picture = named.starts_with("image/");
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|error| error.to_string())? {
+        bytes.extend_from_slice(&chunk);
+        if bytes.len() > MAX_PASTED_IMAGE_BYTES {
+            return Err("Too large.".into());
+        }
+        // anything that turns out to be something else is not read to its end
+        if !picture && bytes.len() >= 16 && picture_type(&bytes).is_none() {
+            return Err("Not a picture.".into());
+        }
     }
+    let kind = if picture {
+        named
+    } else {
+        picture_type(&bytes).ok_or("Not a picture.")?.to_string()
+    };
     // the type goes first, on a line of its own, then the bytes
     let mut body = format!("{kind}\n").into_bytes();
     body.extend_from_slice(&bytes);
     Ok(Response::new(body))
+}
+
+// one answer of openstreetmap's search for an address
+#[derive(serde::Serialize, Debug, PartialEq)]
+struct PlaceMatch {
+    label: String,
+    lat: f64,
+    lng: f64,
+}
+
+// openstreetmap's search for an address, five answers at most, in the language morrow is shown in
+fn place_search_url(query: &str, language: &str) -> Option<String> {
+    let query = query.trim();
+    if query.is_empty() || query.chars().count() > 300 {
+        return None;
+    }
+    let mut url = url::Url::parse("https://nominatim.openstreetmap.org/search").ok()?;
+    {
+        let mut pairs = url.query_pairs_mut();
+        pairs
+            .append_pair("format", "jsonv2")
+            .append_pair("limit", "5")
+            .append_pair("q", query);
+        if !language.is_empty()
+            && language.len() <= 16
+            && language
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-')
+        {
+            pairs.append_pair("accept-language", language);
+        }
+    }
+    Some(url.into())
+}
+
+// the answers of that search, any without a usable point left out
+fn place_matches(json: &Value) -> Vec<PlaceMatch> {
+    let coordinate = |value: Option<&Value>, limit: f64| {
+        let number = match value? {
+            Value::String(text) => text.trim().parse::<f64>().ok()?,
+            Value::Number(number) => number.as_f64()?,
+            _ => return None,
+        };
+        (number.is_finite() && number.abs() <= limit).then_some(number)
+    };
+    json.as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| {
+                    let label = item.get("display_name")?.as_str()?.trim();
+                    if label.is_empty() {
+                        return None;
+                    }
+                    Some(PlaceMatch {
+                        label: label.to_string(),
+                        lat: coordinate(item.get("lat"), 90.0)?,
+                        lng: coordinate(item.get("lon"), 180.0)?,
+                    })
+                })
+                .take(5)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+// an address looked up on openstreetmap, only ever when someone clicks to search for it. nothing but what they
+// typed and the language goes, and searches wait a second between them the way openstreetmap asks
+#[tauri::command]
+async fn look_up_place(query: String, language: String) -> Res<Vec<PlaceMatch>> {
+    static LAST: std::sync::OnceLock<tokio::sync::Mutex<Option<std::time::Instant>>> =
+        std::sync::OnceLock::new();
+    let url =
+        place_search_url(&query, &language).ok_or_else(|| "Nothing to look up.".to_string())?;
+    {
+        let mut last = LAST
+            .get_or_init(|| tokio::sync::Mutex::new(None))
+            .lock()
+            .await;
+        if let Some(previous) = *last {
+            let wait = std::time::Duration::from_secs(1).saturating_sub(previous.elapsed());
+            tokio::time::sleep(wait).await;
+        }
+        *last = Some(std::time::Instant::now());
+    }
+    let client = reqwest::Client::builder()
+        .user_agent(concat!("Morrow/", env!("CARGO_PKG_VERSION")))
+        .timeout(std::time::Duration::from_secs(10))
+        .build()
+        .map_err(|error| error.to_string())?;
+    let response = client
+        .get(&url)
+        .header("accept", "application/json")
+        .send()
+        .await
+        .map_err(|error| error.to_string())?;
+    if !response.status().is_success() {
+        return Err(format!("OpenStreetMap answered {}.", response.status()));
+    }
+    let bytes = response.bytes().await.map_err(|error| error.to_string())?;
+    if bytes.len() > 1024 * 1024 {
+        return Err("Too large.".into());
+    }
+    let json: Value = serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
+    Ok(place_matches(&json))
 }
 
 #[tauri::command]
@@ -681,11 +954,144 @@ async fn ask_save_path<R: Runtime>(
     receive.await.ok().flatten()
 }
 
+// the bytes of a file the page sends. a computer sends them as they are, android's web view only passes
+// json, where they come as a list of numbers or an object numbered from 0, which made every file saved on a
+// phone, a shared pdf among them, fail as invalid
+fn body_bytes(request: &Request<'_>) -> Option<Vec<u8>> {
+    match request.body() {
+        InvokeBody::Raw(data) => Some(data.clone()),
+        InvokeBody::Json(value) => json_bytes(value),
+    }
+}
+
+fn json_bytes(value: &Value) -> Option<Vec<u8>> {
+    let byte = |item: &Value| item.as_u64().filter(|n| *n <= 255).map(|n| n as u8);
+    match value {
+        Value::Array(items) => items.iter().map(byte).collect(),
+        Value::Object(map) => {
+            let mut bytes = vec![0u8; map.len()];
+            for (key, item) in map {
+                let index: usize = key.parse().ok()?;
+                *bytes.get_mut(index)? = byte(item)?;
+            }
+            Some(bytes)
+        }
+        _ => None,
+    }
+}
+
+// what can be imported, and the files picked last. only those can be read from outside the vault
+const IMPORTABLE: [&str; 9] = [
+    "md", "markdown", "mdown", "txt", "html", "htm", "csv", "pdf", "zip",
+];
+static IMPORTS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+fn picked_import(path: &str) -> Res<PathBuf> {
+    IMPORTS
+        .lock()
+        .ok()
+        .and_then(|picked| {
+            picked
+                .iter()
+                .find(|file| file.to_string_lossy() == path)
+                .cloned()
+        })
+        .ok_or_else(|| "Not a file picked to import.".into())
+}
+
+// asks which files to import and gives their names and sizes. nothing of them is read yet
+#[tauri::command]
+async fn import_pick<R: Runtime>(app: AppHandle<R>, title: String, label: String) -> Vec<Value> {
+    let mut dialog = app
+        .dialog()
+        .file()
+        .set_title(title)
+        .add_filter(label, &IMPORTABLE);
+    #[cfg(desktop)]
+    if let Some(window) = main_window(&app) {
+        dialog = dialog.set_parent(&window);
+    }
+    let (send, receive) = tokio::sync::oneshot::channel();
+    dialog.pick_files(move |paths| {
+        let _ = send.send(paths);
+    });
+    let picked: Vec<PathBuf> = receive
+        .await
+        .ok()
+        .flatten()
+        .into_iter()
+        .flatten()
+        .filter_map(|path| path.into_path().ok())
+        .collect();
+    let files = picked
+        .iter()
+        .map(|path| {
+            json!({
+                "path": path.to_string_lossy(),
+                "name": path.file_name().map(|name| name.to_string_lossy()),
+                "size": std::fs::metadata(path).map(|info| info.len()).unwrap_or(0),
+            })
+        })
+        .collect();
+    if let Ok(mut imports) = IMPORTS.lock() {
+        *imports = picked;
+    }
+    files
+}
+
+#[tauri::command]
+async fn import_read(path: String) -> Res<Response> {
+    let file = picked_import(&path)?;
+    blocking(move || std::fs::read(file))
+        .await?
+        .map(Response::new)
+        .map_err(|error| error.to_string())
+}
+
+// zips picked to import, read where they are rather than into memory: what is in them, then each file
+#[tauri::command]
+async fn archive_open(paths: Vec<String>) -> Res<Vec<Value>> {
+    let files = paths
+        .iter()
+        .map(|path| picked_import(path))
+        .collect::<Res<Vec<PathBuf>>>()?;
+    blocking(move || archive::open(&files)).await?
+}
+
+#[tauri::command]
+async fn archive_read(indexes: Vec<usize>) -> Res<Response> {
+    blocking(move || archive::read(&indexes))
+        .await?
+        .map(Response::new)
+}
+
+// a file copied from the zip into the vault. a large one says how far it is every few megabytes
+#[tauri::command]
+async fn archive_save<R: Runtime>(app: AppHandle<R>, index: usize, path: String) -> Res<bool> {
+    const STEP: u64 = 8 * 1024 * 1024;
+    let told = std::cell::Cell::new(0);
+    blocking(move || {
+        archive::save(index, &path, |done| {
+            if done >= told.get() + STEP {
+                told.set(done);
+                to_window(&app, "archive:progress", json!([index, done]));
+            }
+        })
+    })
+    .await?
+}
+
+// lets go of the zip, taking what was copied from it out of the vault again unless the import went through
+#[tauri::command]
+async fn archive_close(keep: bool) -> Res<()> {
+    blocking(move || archive::close(keep)).await.map(|_| ())
+}
+
 // a file the interface made, such as an export or a backup, saved where the person picks
 #[tauri::command]
 async fn save_file<R: Runtime>(app: AppHandle<R>, request: Request<'_>) -> Res<Value> {
     let name = header(&request, "name").unwrap_or_else(|| "Untitled".into());
-    let InvokeBody::Raw(data) = request.body() else {
+    let Some(data) = body_bytes(&request) else {
         return Err("Invalid file data.".into());
     };
     let extension = Path::new(&name)
@@ -695,7 +1101,6 @@ async fn save_file<R: Runtime>(app: AppHandle<R>, request: Request<'_>) -> Res<V
     let Some(path) = ask_save_path(&app, "Save", &name, filter).await else {
         return Ok(json!({ "ok": false, "error": null }));
     };
-    let data = data.clone();
     let target = path.clone();
     match blocking(move || std::fs::write(&target, data)).await? {
         Ok(()) => Ok(json!({ "ok": true, "path": path.to_string_lossy() })),
@@ -883,18 +1288,43 @@ async fn vault_copy_into(dir: String) -> Res<Value> {
     blocking(move || vault::copy_into(&dir)).await
 }
 
-#[tauri::command]
-async fn vault_create_default<R: Runtime>(app: AppHandle<R>) -> Res<String> {
-    // on a phone a new vault goes in its documents folder, where a file manager and a computer can reach it,
-    // once morrow is allowed files outside its own storage. it asks, and keeps to its own storage if not
+// where new vaults go. on a phone that is its documents folder, where a file manager and a computer can reach
+// them, once morrow is allowed files outside its own storage. it asks, and keeps to its own storage if not
+async fn vaults_folder<R: Runtime>(app: &AppHandle<R>) -> PathBuf {
     #[cfg(target_os = "android")]
-    if device::storage_access(&app, true).await.unwrap_or(false) {
-        if let Some(documents) = device::documents_folder(&app).await {
-            return blocking(move || vault::create_default_in(&documents)).await?;
+    if device::storage_access(app, true).await.unwrap_or(false) {
+        if let Some(documents) = device::documents_folder(app).await {
+            return documents;
         }
     }
-    let _ = &app;
-    blocking(vault::create_default).await?
+    let _ = app;
+    paths::documents_dir()
+}
+
+// the same place to show before a vault is made. a phone only knows it once it was asked for access
+#[tauri::command]
+fn vault_new_place() -> Option<String> {
+    (!cfg!(mobile)).then(|| paths::documents_dir().to_string_lossy().into_owned())
+}
+
+#[tauri::command]
+async fn vault_create_default<R: Runtime>(app: AppHandle<R>) -> Res<String> {
+    let folder = vaults_folder(&app).await;
+    blocking(move || vault::create_default_in(&folder)).await?
+}
+
+// a vault with a name of its own, in the folder picked for it or where new vaults go
+#[tauri::command]
+async fn vault_create<R: Runtime>(
+    app: AppHandle<R>,
+    name: String,
+    parent: Option<String>,
+) -> Res<String> {
+    let folder = match parent {
+        Some(parent) => PathBuf::from(parent),
+        None => vaults_folder(&app).await,
+    };
+    blocking(move || vault::create(&name, &folder)).await?
 }
 
 #[tauri::command]
@@ -912,9 +1342,27 @@ async fn vault_reorder(order: Vec<String>) -> Res<()> {
     blocking(move || vault::reorder(&order)).await?
 }
 
+// the file this morrow was started for, when it is in no vault
+struct SingleFile(Option<PathBuf>);
+
 #[tauri::command]
-async fn vault_open<R: Runtime>(app: AppHandle<R>) -> Res<Value> {
+async fn vault_open<R: Runtime>(
+    app: AppHandle<R>,
+    single: tauri::State<'_, SingleFile>,
+) -> Res<Value> {
+    let folder = single
+        .0
+        .as_ref()
+        .and_then(|file| file.parent())
+        .map(|dir| dir.to_string_lossy().into_owned());
     blocking(move || {
+        if let Some(folder) = folder {
+            let handle = app.clone();
+            vault::open(&folder, move |changes| {
+                to_window(&handle, "vault:changes", changes)
+            })?;
+            return Ok(json!({ "ok": true, "root": folder, "file": vault::single_name() }));
+        }
         let state = vault::state();
         let Some(current) = state["current"].as_str().map(String::from) else {
             return Ok(json!({ "ok": false, "root": null }));
@@ -959,20 +1407,18 @@ async fn vault_read_bytes(path: String) -> Res<Response> {
 #[tauri::command]
 async fn vault_create_file(request: Request<'_>) -> Res<()> {
     let path = header(&request, "path").ok_or("Invalid path.")?;
-    let InvokeBody::Raw(data) = request.body() else {
+    let Some(data) = body_bytes(&request) else {
         return Err("Invalid file data.".into());
     };
-    let data = data.clone();
     blocking(move || vault::create_file(&path, &data)).await?
 }
 
 #[tauri::command]
 async fn vault_replace_file(request: Request<'_>) -> Res<()> {
     let path = header(&request, "path").ok_or("Invalid path.")?;
-    let InvokeBody::Raw(data) = request.body() else {
+    let Some(data) = body_bytes(&request) else {
         return Err("Invalid file data.".into());
     };
-    let data = data.clone();
     blocking(move || vault::replace_file(&path, &data)).await?
 }
 
@@ -1052,6 +1498,12 @@ async fn vault_manifest() -> Res<serde_json::Map<String, Value>> {
     blocking(vault::manifest).await?
 }
 
+// which of these paths sync leaves alone, by this vault's .morrowignore or the one another computer sent
+#[tauri::command]
+async fn vault_sync_ignored(other: String, paths: Vec<String>) -> Res<Vec<String>> {
+    blocking(move || Ok(vault::sync_ignored_paths(&other, paths))).await?
+}
+
 #[tauri::command]
 async fn vault_identity() -> Res<Value> {
     blocking(vault::identity).await?
@@ -1060,6 +1512,11 @@ async fn vault_identity() -> Res<Value> {
 #[tauri::command]
 async fn vault_rename(name: String) -> Res<Value> {
     blocking(move || vault::rename(&name)).await?
+}
+
+#[tauri::command]
+async fn vault_set_icon(icon: Option<String>) -> Res<Value> {
+    blocking(move || vault::set_icon(icon.as_deref())).await?
 }
 
 #[tauri::command]
@@ -1187,6 +1644,11 @@ async fn ai_models() -> Value {
 #[tauri::command]
 async fn ai_turn(request: Value) -> Value {
     ai::turn(request).await
+}
+
+#[tauri::command]
+async fn ai_search(request: Value) -> Value {
+    ai::web_search(request).await
 }
 
 #[tauri::command]
@@ -1437,6 +1899,18 @@ async fn acp_set_model(_client_session_id: String, _model_id: String) -> Value {
 
 #[cfg(desktop)]
 #[tauri::command]
+async fn acp_set_config(client_session_id: String, config_id: String, value: String) -> Value {
+    acp::set_config(&client_session_id, &config_id, &value).await
+}
+
+#[cfg(not(desktop))]
+#[tauri::command]
+async fn acp_set_config(_client_session_id: String, _config_id: String, _value: String) -> Value {
+    json!({ "ok": false, "error": "ACP agents are only supported on desktop." })
+}
+
+#[cfg(desktop)]
+#[tauri::command]
 fn acp_respond_permission(request_id: String, option_id: Option<String>) {
     acp::respond_permission(&request_id, option_id);
 }
@@ -1565,15 +2039,28 @@ fn info_script() -> String {
         "dataPath": paths::data_dir().to_string_lossy(),
         "platform": platform(),
         "capturesWindow": native::CAPTURES,
+        "intelOnAppleSilicon": updates::intel_on_apple_silicon(),
     });
     format!("Object.defineProperty(window, '__MORROW_INFO__', {{ value: Object.freeze({info}) }});")
 }
 
 fn create_window<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
     let handle = app.clone();
+    let file = app
+        .try_state::<SingleFile>()
+        .and_then(|single| single.0.clone());
+    let title = file
+        .as_deref()
+        .and_then(Path::file_stem)
+        .map_or("Morrow".into(), |name| name.to_string_lossy().into_owned());
+    let (width, height) = if file.is_some() {
+        (920.0, 780.0)
+    } else {
+        (1280.0, 820.0)
+    };
     let builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
-        .title("Morrow")
-        .inner_size(1280.0, 820.0)
+        .title(title)
+        .inner_size(width, height)
         .min_inner_size(520.0, 420.0)
         .visible(false)
         .initialization_script(info_script())
@@ -1588,7 +2075,7 @@ fn create_window<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
             if !internal && framed(url.as_str()) {
                 return true;
             }
-            if !internal && is_web_url(url.as_str()) {
+            if !internal && is_external_url(url.as_str()) {
                 let _ = handle.opener().open_url(url.as_str(), None::<&str>);
             }
             internal
@@ -1598,7 +2085,8 @@ fn create_window<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
     #[cfg(windows)]
     let builder = builder.additional_browser_args(&native::browser_args());
     #[cfg(windows)]
-    if let Ok(profile) = app.path().app_local_data_dir() {
+    // the web view's settings are only written before it starts, another morrow may be running with them
+    if let (None, Ok(profile)) = (&file, app.path().app_local_data_dir()) {
         native::prepare_spelling(&profile);
     }
     #[cfg(target_os = "macos")]
@@ -1647,11 +2135,35 @@ fn create_window<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
 pub fn run() {
     let mut builder = tauri::Builder::default();
     #[cfg(desktop)]
-    {
+    let single = {
+        paths::init_data_dir(None);
+        let cwd = std::env::current_dir().unwrap_or_default();
+        let given = file_in(std::env::args().skip(1), &cwd);
+        match given.as_deref().map(vault::vault_of) {
+            Some(Some(place)) => {
+                if let Ok(mut opened) = OPENED.lock() {
+                    *opened = Some(place);
+                }
+                None
+            }
+            _ => given,
+        }
+    };
+    #[cfg(mobile)]
+    let single: Option<PathBuf> = None;
+    if let Some(file) = &single {
+        vault::open_single(file);
+    }
+    let alone = single.is_some();
+    #[cfg(desktop)]
+    if !alone {
         builder = builder
-            .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-                bring_forward(app)
-            }))
+            .plugin(tauri_plugin_single_instance::init(
+                |app, args, cwd| match file_in(args.into_iter().skip(1), Path::new(&cwd)) {
+                    Some(file) => open_given(app, &file),
+                    None => bring_forward(app),
+                },
+            ))
             .plugin(
                 tauri_plugin_window_state::Builder::default()
                     .with_state_flags(
@@ -1663,6 +2175,7 @@ pub fn run() {
             );
     }
     builder
+        .manage(SingleFile(single))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_clipboard_manager::init())
@@ -1670,7 +2183,7 @@ pub fn run() {
         .register_asynchronous_uri_scheme_protocol(FILE_SCHEME, |_context, request, responder| {
             std::thread::spawn(move || responder.respond(serve_file(&request)));
         })
-        .setup(|app| {
+        .setup(move |app| {
             paths::init_data_dir(app.path().app_config_dir().ok());
             // a phone keeps vaults in the app's own storage, synced with a computer over the network
             #[cfg(mobile)]
@@ -1690,8 +2203,10 @@ pub fn run() {
                     }
                 });
             }
-            let handle = app.handle().clone();
-            sync::init(move |event| to_window(&handle, "sync:event", event));
+            if !alone {
+                let handle = app.handle().clone();
+                sync::init(move |event| to_window(&handle, "sync:event", event));
+            }
             #[cfg(desktop)]
             {
                 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
@@ -1707,7 +2222,7 @@ pub fn run() {
                     })
                     .build();
                 app.handle().plugin(shortcuts)?;
-                if background::read().quick_capture {
+                if !alone && background::read().quick_capture {
                     let _ = app.global_shortcut().register(background::CAPTURE_SHORTCUT);
                 }
                 app.handle().plugin(tauri_plugin_autostart::init(
@@ -1736,7 +2251,10 @@ pub fn run() {
             fetch_calendar,
             fetch_image,
             fetch_page_head,
+            look_up_place,
+            post_webhook,
             allow_frame,
+            frame_allowed,
             capture_submit,
             capture_open,
             capture_hide,
@@ -1746,6 +2264,12 @@ pub fn run() {
             show_backups,
             write_backup,
             notify,
+            import_pick,
+            import_read,
+            archive_open,
+            archive_read,
+            archive_save,
+            archive_close,
             save_file,
             export_pdf,
             export_png,
@@ -1754,11 +2278,14 @@ pub fn run() {
             vault_cloud,
             vault_copy_into,
             vault_create_default,
+            vault_create,
+            vault_new_place,
             vault_select,
             vault_forget,
             vault_reorder,
             take_shared,
             read_shared_file,
+            take_opened,
             vault_open,
             vault_close,
             vault_scan,
@@ -1774,8 +2301,10 @@ pub fn run() {
             vault_open_link,
             vault_copy_image,
             vault_manifest,
+            vault_sync_ignored,
             vault_identity,
             vault_rename,
+            vault_set_icon,
             vault_read_synced,
             vault_write_synced,
             vault_prepare_copy,
@@ -1796,6 +2325,7 @@ pub fn run() {
             ai_configure,
             ai_models,
             ai_turn,
+            ai_search,
             ai_cancel,
             mcp_launch,
             mcp_set_enabled,
@@ -1811,15 +2341,25 @@ pub fn run() {
             acp_cancel,
             acp_set_mode,
             acp_set_model,
+            acp_set_config,
             acp_respond_permission,
         ])
         .build(tauri::generate_context!())
         .expect("Morrow could not start")
         .run(|_app, event| {
+            // a mac hands files to the morrow that is running rather than as arguments
+            #[cfg(target_os = "macos")]
+            if let tauri::RunEvent::Opened { urls } = &event {
+                for file in urls.iter().filter_map(|url| url.to_file_path().ok()) {
+                    open_given(_app, &file);
+                }
+            }
             if let tauri::RunEvent::Exit = event {
                 #[cfg(desktop)]
                 acp::kill_all();
                 sync::close();
+                // an import cut off by closing the window leaves nothing half done
+                archive::close(false);
                 vault::close();
             }
         });
@@ -1828,6 +2368,107 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn looks_up_a_place_with_only_what_was_typed() {
+        let url = place_search_url(" Rua Augusta 10, Lisboa ", "pt").unwrap();
+        assert!(url.starts_with("https://nominatim.openstreetmap.org/search?"));
+        assert!(url.contains("format=jsonv2"));
+        assert!(url.contains("limit=5"));
+        assert!(url.contains("q=Rua+Augusta+10%2C+Lisboa"));
+        assert!(url.contains("accept-language=pt"));
+        // a language that is not a language tag is left out rather than sent
+        assert!(!place_search_url("Lisboa", "pt&x=1")
+            .unwrap()
+            .contains("accept-language"));
+        assert_eq!(place_search_url("   ", "en"), None);
+        assert_eq!(place_search_url(&"a".repeat(301), "en"), None);
+    }
+
+    #[test]
+    #[cfg(desktop)]
+    fn finds_the_markdown_file_it_was_started_for() {
+        let dir = std::env::temp_dir().join(format!("morrow-given-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("Read me.MD"), "x").unwrap();
+        std::fs::write(dir.join("photo.png"), "x").unwrap();
+        let find = |args: &[&str]| file_in(args.iter().map(|arg| arg.to_string()), &dir);
+        assert_eq!(
+            find(&["--autostart", "photo.png", "Read me.MD"]),
+            dunce::canonicalize(dir.join("Read me.MD")).ok()
+        );
+        assert_eq!(find(&["Gone.md"]), None);
+        assert_eq!(find(&["--autostart"]), None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn tells_a_picture_by_its_first_bytes() {
+        assert_eq!(picture_type(b"\x89PNG\r\n\x1a\n...."), Some("image/png"));
+        assert_eq!(picture_type(&[0, 0, 1, 0, 2, 0]), Some("image/x-icon"));
+        assert_eq!(picture_type(b"RIFF\x10\0\0\0WEBPVP8 "), Some("image/webp"));
+        assert_eq!(picture_type(b"RIFF\x10\0\0\0WAVEfmt "), None);
+        assert_eq!(picture_type(b"<!doctype html>"), None);
+        assert_eq!(picture_type(b""), None);
+    }
+
+    #[test]
+    fn reads_the_places_openstreetmap_found() {
+        let json = json!([
+            { "display_name": "Rua Augusta, Lisboa", "lat": "38.7101", "lon": "-9.1368" },
+            { "display_name": "Nowhere", "lat": "91", "lon": "0" },
+            { "display_name": "", "lat": "1", "lon": "1" },
+            { "display_name": "No point" },
+            { "display_name": "Numbers", "lat": 1.5, "lon": 2.5 }
+        ]);
+        assert_eq!(
+            place_matches(&json),
+            vec![
+                PlaceMatch {
+                    label: "Rua Augusta, Lisboa".into(),
+                    lat: 38.7101,
+                    lng: -9.1368
+                },
+                PlaceMatch {
+                    label: "Numbers".into(),
+                    lat: 1.5,
+                    lng: 2.5
+                }
+            ]
+        );
+        assert!(place_matches(&json!({ "error": "nope" })).is_empty());
+    }
+
+    #[test]
+    fn hands_only_web_mail_and_call_addresses_to_the_system() {
+        assert!(is_external_url("https://example.com"));
+        assert!(is_external_url("MAILTO:ada@example.com"));
+        assert!(is_external_url("tel:+442079460000"));
+        assert!(!is_external_url("file:///etc/passwd"));
+        assert!(!is_external_url("javascript:alert(1)"));
+        assert!(!is_external_url("C:/Windows/system32/calc.exe"));
+    }
+
+    #[test]
+    fn webhooks_go_only_to_web_addresses() {
+        assert!(webhook_allowed("https://hooks.example.com/abc"));
+        assert!(webhook_allowed("HTTP://localhost:8080/hook"));
+        assert!(!webhook_allowed("file:///etc/passwd"));
+        assert!(!webhook_allowed("javascript:alert(1)"));
+        assert!(!webhook_allowed(&format!(
+            "https://example.com/{}",
+            "a".repeat(2000)
+        )));
+    }
+
+    #[test]
+    fn reads_file_bytes_android_sends_as_json() {
+        assert_eq!(json_bytes(&json!([37, 80, 68, 70])), Some(b"%PDF".to_vec()));
+        assert_eq!(json_bytes(&json!({"1": 80, "0": 37})), Some(b"%P".to_vec()));
+        assert_eq!(json_bytes(&json!([300])), None);
+        assert_eq!(json_bytes(&json!({"0": 1, "5": 2})), None);
+        assert_eq!(json_bytes(&json!("text")), None);
+    }
 
     #[test]
     fn serves_local_media_in_parts() {

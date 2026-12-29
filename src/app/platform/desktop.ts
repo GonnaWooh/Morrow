@@ -1,3 +1,5 @@
+import { placeMatches, placeSearchUrl } from '../../core/place';
+import type { PlaceMatch } from '../../core/place';
 import { tauriBridge } from './tauri';
 
 export interface CloudFolder {
@@ -8,18 +10,27 @@ export interface CloudFolder {
 export interface DesktopVaultApi {
   state(): Promise<{
     current: string | null;
-    recent: Array<{ path: string; name: string; exists: boolean }>;
+    // icon is the one a vault was given, kept in the vault like its name. older versions of morrow leave it out
+    recent: Array<{ path: string; name: string; icon?: string | null; exists: boolean }>;
   }>;
   choose(start?: string): Promise<string | null>;
   // the folders cloud apps sync on this computer, and the one the open vault is in
   cloud(): Promise<{ folders: CloudFolder[]; inside: CloudFolder | null }>;
   copyInto(dir: string): Promise<{ ok: boolean; path?: string; error?: string }>;
   createDefault(): Promise<string>;
+  // where a new vault goes unless another folder is picked, null on a phone, which only knows once asked
+  newPlace(): Promise<string | null>;
+  // a new vault's folder in the one given, or where new vaults go. 'exists' when the name is taken there
+  create(name: string, parent: string | null): Promise<string>;
   select(dir: string): Promise<{ ok: boolean; error?: string }>;
   forget(dir: string): Promise<void>;
   // the vaults known to morrow in the order to list them
   reorder?(order: string[]): Promise<void>;
-  open(): Promise<{ ok: boolean; root: string | null }>;
+  // with a file's name when morrow was opened for one markdown file that is in no vault
+  open(): Promise<{ ok: boolean; root: string | null; file?: string | null }>;
+  // a file of a vault the system asked morrow to open, given once
+  takeOpened?(): Promise<{ vault: string; path: string } | null>;
+  onOpened?(listener: () => void): () => void;
   close(): Promise<void>;
   scan(): Promise<unknown>;
   apply(ops: unknown): Promise<unknown>;
@@ -36,9 +47,13 @@ export interface DesktopVaultApi {
   copyImage(path: string): Promise<boolean>;
   onChanges(listener: (changes: unknown) => void): () => void;
   manifest(): Promise<Record<string, string>>;
+  // which of these paths sync leaves alone, by this vault's .morrowignore or another computer's
+  syncIgnored?(other: string, paths: string[]): Promise<string[]>;
   identity(): Promise<{ id: string; name: string }>;
   // the name the open vault shows, kept in the vault. an empty one goes back to the folder's name
   rename?(name: string): Promise<{ name: string }>;
+  // the open vault's icon, an emoji or a flat icon, kept in the vault. none goes back to morrow's own
+  setIcon?(icon: string | null): Promise<{ icon: string | null }>;
   readSynced(path: string): Promise<string | null>;
   writeSynced(
     path: string,
@@ -48,6 +63,20 @@ export interface DesktopVaultApi {
   prepareCopy(dir: string, vaultId: string): Promise<{ ok: boolean; error?: string }>;
   syncBase(peerId: string): Promise<Record<string, string>>;
   saveSyncBase(peerId: string, files: Record<string, string>): Promise<void>;
+}
+
+// files picked to import, which can be larger than fits in memory
+export interface DesktopImportsApi {
+  // asks which ones, nothing of them is read yet
+  pick(title: string, label: string): Promise<Array<{ path: string; name: string; size: number }>>;
+  read(path: string): Promise<Uint8Array | null>;
+  // zips are read where they are: first what is in them, as if they were one, then each file on its own
+  openArchives(paths: string[]): Promise<Array<{ path: string; size: number; readable: boolean }>>;
+  readEntries(indexes: number[]): Promise<Array<Uint8Array | null>>;
+  // copies a file from the zip into the vault, false when it is damaged. progress is told its bytes so far
+  saveEntry(index: number, path: string, progress?: (bytes: number) => void): Promise<boolean>;
+  // without keep the files copied so far are taken out of the vault again
+  closeArchives(keep: boolean): Promise<void>;
 }
 
 export interface SyncPeer {
@@ -96,7 +125,8 @@ export interface DesktopSyncApi {
   onEvent(listener: (event: SyncEvent) => void): () => void;
 }
 
-export type AssistantProviderId = 'anthropic' | 'openai' | 'gemini' | 'openrouter' | 'groq' | 'custom';
+export type AssistantProviderId =
+  'anthropic' | 'openai' | 'gemini' | 'openrouter' | 'groq' | 'opencode' | 'custom';
 
 export interface AssistantSettings {
   provider: AssistantProviderId;
@@ -112,12 +142,27 @@ export interface AssistantSettings {
     defaultModel: string;
     keyUrl: string;
   }>;
+  search: {
+    provider: AssistantSearchProvider;
+    // where a searxng of one's own answers
+    url: string;
+    hasKey: boolean;
+  };
 }
+
+// who searches the web. auto is the model's own search, or exa for a model without one
+export type AssistantSearchProvider = 'auto' | 'exa' | 'tavily' | 'searxng';
 
 export interface AssistantToolSpec {
   name: string;
   description: string;
   parameters: Record<string, unknown>;
+}
+
+// a picture sent to the assistant, its bytes in base64
+export interface AssistantImage {
+  mediaType: 'image/jpeg' | 'image/png' | 'image/gif' | 'image/webp';
+  data: string;
 }
 
 export type AssistantTurnResult =
@@ -129,8 +174,17 @@ export type AssistantTurnResult =
       toolCalls: Array<{ id: string; name: string; input: Record<string, unknown> }>;
       stop: 'done' | 'tools' | 'refusal' | 'length';
       model: string;
+      // what was searched for on the web during the turn, by the provider itself
+      searches?: string[];
     }
-  | { ok: false; error: string };
+  | {
+      ok: false;
+      error: string;
+      // context: the conversation no longer fits the model, contextLikely: a model on this computer failed
+      // without a reason, which is what it does when the conversation outgrows its context window
+      code?: 'context' | 'contextLikely' | null;
+      status?: number | null;
+    };
 
 // the optional assistant, its key never leaves the main process
 export interface DesktopAssistantApi {
@@ -140,25 +194,45 @@ export interface DesktopAssistantApi {
     model?: string;
     baseUrl?: string;
     key?: string | null;
+    search?: { provider?: AssistantSearchProvider; url?: string; key?: string | null };
   }): Promise<AssistantSettings>;
   models(): Promise<{ ok: boolean; models: string[]; error?: string }>;
   turn(request: {
     id: string;
     history: unknown[];
     add:
-      | { kind: 'user'; text: string }
-      | { kind: 'tools'; results: Array<{ id: string; content: string; isError: boolean }>; text?: string };
+      | { kind: 'user'; text: string; images?: AssistantImage[] }
+      | {
+          kind: 'tools';
+          results: Array<{ id: string; content: string; isError: boolean }>;
+          text?: string;
+          images?: AssistantImage[];
+        };
     system: string;
     tools: AssistantToolSpec[];
+    options?: { webSearch?: boolean; reasoning?: boolean };
   }): Promise<AssistantTurnResult>;
+  // searches the web for a model that asked for it, cancelled by its id like a turn
+  search(request: {
+    id: string;
+    query: string;
+  }): Promise<{ ok: true; text: string } | { ok: false; error: string }>;
   cancel(id: string): Promise<void>;
+}
+
+// the start of a web page and the address it came from, which is another one when the link was passed on
+export interface PageHead {
+  url: string;
+  html: string;
 }
 
 export interface UpdateInfo {
   version: string;
   notes: string;
   url: string;
-  // windows installs and linux appimages update themselves, the rest open the release page
+  // the file for this mac, others that do not update themselves go to the release page
+  download?: string | null;
+  // windows installs and linux appimages update themselves
   installable: boolean;
 }
 
@@ -270,6 +344,8 @@ export type AcpStartSessionResult =
       currentModeId: string | null;
       models: AcpSessionModel[];
       currentModelId: string | null;
+      // the choices newer agents offer instead of modes and models, as they sent them
+      configOptions?: unknown;
       agentName?: string;
       agentVersion?: string;
     }
@@ -327,6 +403,11 @@ export interface DesktopAcpApi {
   cancel(clientSessionId: string): Promise<void>;
   setMode(clientSessionId: string, modeId: string): Promise<{ ok: boolean; error?: string }>;
   setModel(clientSessionId: string, modelId: string): Promise<{ ok: boolean; error?: string }>;
+  setConfig(
+    clientSessionId: string,
+    configId: string,
+    value: string,
+  ): Promise<{ ok: boolean; error?: string; configOptions?: unknown }>;
   respondPermission(requestId: string, optionId: string | null): Promise<void>;
   onEvent(listener: (event: AcpEvent) => void): () => void;
 }
@@ -337,8 +418,11 @@ export interface DesktopBridge {
   updates?: DesktopUpdatesApi;
   mcp?: DesktopMcpApi;
   vault?: DesktopVaultApi;
+  imports?: DesktopImportsApi;
   sync?: DesktopSyncApi;
   platform: string;
+  // this is the morrow for intel macs, on a mac with apple silicon
+  intelOnAppleSilicon?: boolean;
   version: string;
   dataPath: string;
   onCommand(listener: (id: string) => void): () => void;
@@ -347,11 +431,15 @@ export interface DesktopBridge {
   setTheme(theme: 'light' | 'dark', color?: string): void;
   // the native window buttons of the electron versions, which took the colours under them
   paintTitleBar?(color: string, symbolColor: string): void;
+  // the window filling the whole screen without its bars, or back as it was
+  toggleFullscreen?(): Promise<void>;
   openExternal(url: string): Promise<void>;
   showDataFolder(): Promise<void>;
   writeAutoBackup(json: string): Promise<{ ok: true; path: string } | { ok: false; error: string }>;
   showBackupsFolder(): Promise<void>;
   notify?(title: string, body: string, pageId: string | null): void;
+  // the number of unread notifications on morrow's taskbar button or dock icon, 0 takes it away
+  setBadge?(count: number): void;
   exportPdf(name: string): Promise<{ ok: true; path: string } | { ok: false; error: string | null }>;
   exportPng?(
     name: string,
@@ -378,8 +466,13 @@ export interface DesktopBridge {
   spellSuggest?(word: string): Promise<string[]>;
   spellAdd?(word: string): Promise<void>;
   fetchImage?(url: string): Promise<{ type: string; data: ArrayBuffer } | null>;
-  // the top of a web page, read for the title and description of a bookmark or a link mention
-  fetchPageHead?(url: string): Promise<string>;
+  // the top of a web page, read for the title and description of a bookmark or a link mention and for the icon of
+  // its site
+  fetchPageHead?(url: string): Promise<PageHead>;
+  // an address searched for on openstreetmap, asked for by the native side the page can't reach the web from
+  lookUpPlace?(query: string, language: string): Promise<PlaceMatch[]>;
+  // a button's webhook step, posted when the button is clicked, the status the server answered with
+  postWebhook?(url: string, body: string): Promise<number>;
   // opening with the computer, perhaps minimized, and the quick capture box from any app
   backgroundSettings?(): Promise<BackgroundSettings>;
   setBackgroundSettings?(settings: BackgroundSettings): Promise<void>;
@@ -389,6 +482,8 @@ export interface DesktopBridge {
   onCaptureText?(listener: (text: string) => void): () => void;
   // lets a website load in a frame of the page, rather than opening in the browser
   allowFrame?(url: string): Promise<boolean>;
+  // whether a website lets itself be shown in another page's frame, many refuse
+  frameAllowed?(url: string): Promise<boolean>;
   // a file made in the app, saved where the person picks. the webview has no downloads of its own
   saveFile?(
     name: string,
@@ -542,8 +637,22 @@ export async function copyText(text: string): Promise<boolean> {
   }
 }
 
+// whether an address can be searched for on openstreetmap here
+export const canLookUpPlaces = !desktop || !!desktop.lookUpPlace;
+
+// an address searched for on openstreetmap. only ever called when someone clicks to search, never as they type
+export async function lookUpPlace(query: string, language: string): Promise<PlaceMatch[]> {
+  if (desktop) {
+    if (!desktop.lookUpPlace) return [];
+    return desktop.lookUpPlace(query, language);
+  }
+  const response = await fetch(placeSearchUrl(query, language), { headers: { accept: 'application/json' } });
+  if (!response.ok) throw new Error(`OpenStreetMap answered ${response.status}`);
+  return placeMatches(await response.json());
+}
+
 export function openExternal(url: string): void {
-  if (!/^(https?:|mailto:)/i.test(url)) return;
+  if (!/^(https?:|mailto:|tel:)/i.test(url)) return;
   if (desktop) void desktop.openExternal(url);
   else window.open(url, '_blank', 'noopener,noreferrer');
 }

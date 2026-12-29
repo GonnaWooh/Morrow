@@ -245,6 +245,15 @@
 .prose .text-purple {
   color: var(--c-purple-text);
 }
+.prose .text-cyan {
+  color: var(--c-cyan-text);
+}
+.prose .text-indigo {
+  color: var(--c-indigo-text);
+}
+.prose .text-lime {
+  color: var(--c-lime-text);
+}
 .prose .text-pink {
   color: var(--c-pink-text);
 }
@@ -277,6 +286,18 @@
 }
 .prose mark.bg-purple {
   background: var(--c-purple);
+  color: inherit;
+}
+.prose mark.bg-cyan {
+  background: var(--c-cyan);
+  color: inherit;
+}
+.prose mark.bg-indigo {
+  background: var(--c-indigo);
+  color: inherit;
+}
+.prose mark.bg-lime {
+  background: var(--c-lime);
   color: inherit;
 }
 .prose mark.bg-pink {
@@ -316,6 +337,15 @@
 .menu-swatch.swatch-purple {
   background: var(--c-purple);
 }
+.menu-swatch.swatch-cyan {
+  background: var(--c-cyan);
+}
+.menu-swatch.swatch-indigo {
+  background: var(--c-indigo);
+}
+.menu-swatch.swatch-lime {
+  background: var(--c-lime);
+}
 .menu-swatch.swatch-pink {
   background: var(--c-pink);
 }
@@ -337,6 +367,21 @@
 .prose ul.block-bg,
 .prose ol.block-bg {
   padding-left: calc(1.45em + 6px);
+}
+/* a callout given a background takes it in place of its tone's, with a border to match */
+.prose .callout.block-bg {
+  --callout-bg: var(--block-bg);
+  --callout-border: color-mix(in srgb, var(--block-bg) 70%, var(--border));
+  padding: 14px 16px 14px 14px;
+  margin-left: 0;
+  margin-right: 0;
+  border-radius: var(--radius-lg);
+  background: var(--callout-bg);
+  box-shadow: none;
+}
+.prose .callout.is-border {
+  --callout-border: var(--border-strong);
+  background: none;
 }
 /* an item of a list on its own is coloured where its text is, its bullet and its words stay put */
 .prose li.block-bg {
@@ -365,6 +410,15 @@
 }
 .prose .block-bg-purple {
   --block-bg: var(--c-purple);
+}
+.prose .block-bg-cyan {
+  --block-bg: var(--c-cyan);
+}
+.prose .block-bg-indigo {
+  --block-bg: var(--c-indigo);
+}
+.prose .block-bg-lime {
+  --block-bg: var(--c-lime);
 }
 .prose .block-bg-pink {
   --block-bg: var(--c-pink);
@@ -411,8 +465,26 @@
 .color-dot.text-purple {
   color: var(--c-purple-text);
 }
+.color-dot.text-cyan {
+  color: var(--c-cyan-text);
+}
+.color-dot.text-indigo {
+  color: var(--c-indigo-text);
+}
+.color-dot.text-lime {
+  color: var(--c-lime-text);
+}
 .color-dot.bg-purple {
   background: var(--c-purple);
+}
+.color-dot.bg-cyan {
+  background: var(--c-cyan);
+}
+.color-dot.bg-indigo {
+  background: var(--c-indigo);
+}
+.color-dot.bg-lime {
+  background: var(--c-lime);
 }
 .color-dot.text-pink {
   color: var(--c-pink-text);
@@ -467,7 +539,8 @@
 :root[data-colorful='true'] .icon-kind-templates {
   color: var(--c-green-text);
 }
-:root[data-colorful='true'] .icon-kind-page {
+:root[data-colorful='true'] .icon-kind-page,
+:root[data-colorful='true'] .icon-kind-folder {
   color: color-mix(in srgb, var(--accent) 55%, var(--text-faint));
 }
 :root[data-colorful='true'] .tag-chip.tag-gray {
@@ -496,6 +569,18 @@
 }
 :root[data-colorful='true'] .tag-chip.tag-purple {
   background: var(--solid-purple);
+  color: #fff;
+}
+:root[data-colorful='true'] .tag-chip.tag-cyan {
+  background: var(--solid-cyan);
+  color: #fff;
+}
+:root[data-colorful='true'] .tag-chip.tag-indigo {
+  background: var(--solid-indigo);
+  color: #fff;
+}
+:root[data-colorful='true'] .tag-chip.tag-lime {
+  background: var(--solid-lime);
   color: #fff;
 }
 :root[data-colorful='true'] .tag-chip.tag-pink {
@@ -535,6 +620,18 @@
 .tag-chip.tag-picked.tag-purple {
   background: var(--c-purple);
   color: var(--c-purple-text);
+}
+.tag-chip.tag-picked.tag-cyan {
+  background: var(--c-cyan);
+  color: var(--c-cyan-text);
+}
+.tag-chip.tag-picked.tag-indigo {
+  background: var(--c-indigo);
+  color: var(--c-indigo-text);
+}
+.tag-chip.tag-picked.tag-lime {
+  background: var(--c-lime);
+  color: var(--c-lime-text);
 }
 .tag-chip.tag-picked.tag-pink {
   background: var(--c-pink);
@@ -716,6 +813,18 @@
 .tint-purple {
   --tint: var(--c-purple);
   --tint-text: var(--c-purple-text);
+}
+.tint-cyan {
+  --tint: var(--c-cyan);
+  --tint-text: var(--c-cyan-text);
+}
+.tint-indigo {
+  --tint: var(--c-indigo);
+  --tint-text: var(--c-indigo-text);
+}
+.tint-lime {
+  --tint: var(--c-lime);
+  --tint-text: var(--c-lime-text);
 }
 .tint-pink {
   --tint: var(--c-pink);
@@ -1044,6 +1153,84 @@ button.home-stat:hover {
 }
 .prose .page-embed-body img {
   max-width: 100%;
+}
+
+/* coloured words and highlights in a page shown inside another, written with notion's names */
+.prose .page-embed-body mark[data-notion-highlight] {
+  background: none;
+  color: inherit;
+}
+.prose .page-embed-body mark.highlight-gray {
+  color: var(--c-gray-text);
+}
+.prose .page-embed-body mark.highlight-gray_background {
+  background: var(--c-gray);
+}
+.prose .page-embed-body mark.highlight-brown {
+  color: var(--c-brown-text);
+}
+.prose .page-embed-body mark.highlight-brown_background {
+  background: var(--c-brown);
+}
+.prose .page-embed-body mark.highlight-orange {
+  color: var(--c-orange-text);
+}
+.prose .page-embed-body mark.highlight-orange_background {
+  background: var(--c-orange);
+}
+.prose .page-embed-body mark.highlight-yellow {
+  color: var(--c-yellow-text);
+}
+.prose .page-embed-body mark.highlight-yellow_background {
+  background: var(--c-yellow);
+}
+.prose .page-embed-body mark.highlight-teal {
+  color: var(--c-green-text);
+}
+.prose .page-embed-body mark.highlight-teal_background {
+  background: var(--c-green);
+}
+.prose .page-embed-body mark.highlight-blue {
+  color: var(--c-blue-text);
+}
+.prose .page-embed-body mark.highlight-blue_background {
+  background: var(--c-blue);
+}
+.prose .page-embed-body mark.highlight-purple {
+  color: var(--c-purple-text);
+}
+.prose .page-embed-body mark.highlight-cyan {
+  color: var(--c-cyan-text);
+}
+.prose .page-embed-body mark.highlight-indigo {
+  color: var(--c-indigo-text);
+}
+.prose .page-embed-body mark.highlight-lime {
+  color: var(--c-lime-text);
+}
+.prose .page-embed-body mark.highlight-purple_background {
+  background: var(--c-purple);
+}
+.prose .page-embed-body mark.highlight-cyan_background {
+  background: var(--c-cyan);
+}
+.prose .page-embed-body mark.highlight-indigo_background {
+  background: var(--c-indigo);
+}
+.prose .page-embed-body mark.highlight-lime_background {
+  background: var(--c-lime);
+}
+.prose .page-embed-body mark.highlight-pink {
+  color: var(--c-pink-text);
+}
+.prose .page-embed-body mark.highlight-pink_background {
+  background: var(--c-pink);
+}
+.prose .page-embed-body mark.highlight-red {
+  color: var(--c-red-text);
+}
+.prose .page-embed-body mark.highlight-red_background {
+  background: var(--c-red);
 }
 
 /* flashcards */
@@ -1375,6 +1562,7 @@ button.home-stat:hover {
 }
 .emoji-top {
   display: flex;
+  align-items: center;
   gap: 6px;
 }
 .emoji-top .text-input {
@@ -1547,6 +1735,269 @@ button.home-stat:hover {
   margin-right: 6px;
 }
 
+/* handwriting, on paper that moves and grows with the view */
+
+.canvas-view.paper-plain {
+  background-image: none;
+}
+.canvas-view.paper-lines {
+  background-image: linear-gradient(to bottom, var(--border) 1px, transparent 1px);
+  background-size: 100% calc(var(--grid-size) * 1.5);
+}
+.canvas-view.paper-grid {
+  background-image:
+    linear-gradient(to bottom, var(--border) 1px, transparent 1px),
+    linear-gradient(to right, var(--border) 1px, transparent 1px);
+}
+
+/* mind map */
+
+.canvas-view.mind-map {
+  background-image: none;
+}
+.mind-topic {
+  position: absolute;
+  width: max-content;
+  min-width: 48px;
+  max-width: 320px;
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--card-color, var(--text-faint)) 10%, var(--surface));
+  border: 1.5px solid var(--card-color, var(--border-strong));
+  cursor: default;
+}
+.mind-topic .canvas-text {
+  padding: 6px 13px;
+}
+.mind-topic.is-middle {
+  background: var(--text);
+  border-color: var(--text);
+}
+.mind-topic.is-middle .canvas-text {
+  padding: 10px 20px;
+  font-size: 18px;
+  font-weight: 600;
+  color: var(--bg);
+}
+.mind-topic.is-middle[class*='canvas-color-'],
+.mind-topic.is-middle.has-color {
+  background: var(--card-color);
+  border-color: var(--card-color);
+}
+.mind-topic.is-selected {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.mind-topic.is-moving {
+  z-index: 3;
+  opacity: 0.65;
+  pointer-events: none;
+}
+.mind-topic.is-drop-under {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.mind-topic.is-drop-before::before,
+.mind-topic.is-drop-after::before {
+  content: '';
+  position: absolute;
+  inset-inline: 0;
+  height: 3px;
+  border-radius: 2px;
+  background: var(--accent);
+}
+.mind-topic.is-drop-before::before {
+  top: -9px;
+}
+.mind-topic.is-drop-after::before {
+  bottom: -9px;
+}
+.mind-placeholder {
+  opacity: 0.6;
+}
+.is-middle > .mind-placeholder {
+  opacity: 1;
+}
+.mind-page {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.mind-page svg {
+  flex: none;
+}
+/* the copy of the words and the text field lie on each other in one cell, so the field is as large as them */
+.mind-editor {
+  display: grid;
+}
+.mind-editor > * {
+  grid-area: 1 / 1;
+  min-width: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.mind-editor > span {
+  visibility: hidden;
+}
+.mind-editor > textarea {
+  width: 100%;
+  height: 100%;
+  resize: none;
+  overflow: hidden;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  outline: none;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: text;
+}
+.mind-tools {
+  position: absolute;
+  top: 50%;
+  display: flex;
+  gap: 3px;
+  padding: 0 4px;
+  transform: translateY(-50%);
+  z-index: 2;
+}
+.mind-tools.is-right {
+  left: 100%;
+}
+.mind-tools.is-left {
+  right: 100%;
+  flex-direction: row-reverse;
+}
+.mind-tools button {
+  display: grid;
+  place-items: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 4px;
+  border: 1.5px solid var(--card-color, var(--border-strong));
+  border-radius: 9px;
+  background: var(--surface);
+  color: var(--text-muted);
+  font-size: 11px;
+  line-height: 1;
+}
+.mind-tools .mind-add {
+  padding: 0;
+}
+.mind-tools button:not(.is-folded) {
+  opacity: 0;
+}
+.mind-topic:hover > .mind-tools button,
+.mind-topic.is-selected > .mind-tools button,
+.mind-tools button:focus-visible {
+  opacity: 1;
+}
+.canvas-view.is-capturing .mind-tools,
+.canvas-view.is-capturing .mind-hint {
+  visibility: hidden;
+}
+.canvas-edge-line.is-extra {
+  stroke-dasharray: 5 5;
+}
+.canvas-empty.mind-hint {
+  top: auto;
+  bottom: 74px;
+}
+
+/* comments on words of the page */
+
+.prose .commented {
+  box-shadow: inset 0 -2px 0 var(--accent);
+  cursor: pointer;
+}
+.prose .commented:hover,
+.prose .commented.is-pending {
+  background: var(--accent-soft);
+}
+.comment-layer {
+  position: absolute;
+  inset: 0 0 auto 0;
+  height: 0;
+  font-family: var(--font-ui);
+}
+.comment-icon {
+  position: absolute;
+  right: -30px;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  height: 22px;
+  padding: 0 3px;
+  transform: translateY(-50%);
+  border-radius: 6px;
+  color: var(--accent);
+  font-size: 11px;
+}
+.comment-icon:hover {
+  background: var(--hover);
+}
+.comment-popover {
+  width: min(380px, calc(100vw - 16px));
+  max-height: min(60vh, 480px);
+  overflow: auto;
+  padding: 10px 12px;
+}
+.comment + .comment {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+}
+.comment-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  min-height: 26px;
+}
+.prose.comment-text {
+  min-height: 0;
+  padding: 0;
+  font-family: var(--font-ui);
+  font-size: 14px;
+  line-height: 1.5;
+}
+.comment-editor .prose.comment-text {
+  min-height: 24px;
+}
+.prose.comment-text > :first-child {
+  margin-top: 0;
+}
+.prose.comment-text > :last-child {
+  margin-bottom: 0;
+}
+.comment-tools {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 1px;
+  margin: 8px -4px 0;
+}
+.comment-tools .tool-button {
+  width: 26px;
+  height: 26px;
+}
+.comment-done {
+  margin-left: auto;
+}
+/* with several comments in the panel only the one being written shows its buttons */
+.comment:not(:only-child):not(:focus-within) .comment-tools {
+  display: none;
+}
+.comment-preview {
+  position: fixed;
+  z-index: 60;
+  width: max-content;
+  max-width: 320px;
+  max-height: 240px;
+  overflow: hidden;
+  padding: 8px 12px;
+  pointer-events: none;
+}
+
 /* sync through a cloud app's folder */
 
 /* the colour themes in settings, a little picture of a page with its sidebar and lines of text */
@@ -1630,6 +2081,18 @@ button.home-stat:hover {
 .icon-colour-dot.flat-icon-purple {
   color: var(--c-purple-text);
 }
+.flat-icon.has-colour.flat-icon-cyan,
+.icon-colour-dot.flat-icon-cyan {
+  color: var(--c-cyan-text);
+}
+.flat-icon.has-colour.flat-icon-indigo,
+.icon-colour-dot.flat-icon-indigo {
+  color: var(--c-indigo-text);
+}
+.flat-icon.has-colour.flat-icon-lime,
+.icon-colour-dot.flat-icon-lime {
+  color: var(--c-lime-text);
+}
 .flat-icon.has-colour.flat-icon-pink,
 .icon-colour-dot.flat-icon-pink {
   color: var(--c-pink-text);
@@ -1642,6 +2105,7 @@ button.home-stat:hover {
   display: flex;
   flex-wrap: wrap;
   gap: 4px;
+  margin-top: 8px;
   padding: 0 0 8px;
 }
 .icon-colour {
@@ -1700,4 +2164,29 @@ button.home-stat:hover {
 }
 .prose p[data-embed-title='hidden'] .page-embed:not(.is-live) {
   padding-top: 6px;
+}
+
+/* a markdown file opened by itself, without what belongs to a vault */
+
+.single-file {
+  grid-template-columns: minmax(0, 1fr);
+}
+.single-file .tab-bar {
+  display: flex;
+  align-items: center;
+  padding-left: 18px;
+}
+.single-file-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-muted);
+  font-size: var(--text-ui);
+}
+.single-file .topbar-nav,
+.single-file .topbar-center > *,
+.single-file .topbar-actions > .icon-button:not([aria-pressed]),
+.single-file .topbar-actions > .icon-button[aria-pressed]:has(.lucide-star),
+.single-file .page-section {
+  display: none;
 }

@@ -5,7 +5,7 @@ import type { Command } from './commands';
 import { fileIdsInDoc } from './doc';
 import { MAX_SNAPSHOTS_PER_PAGE, snapshotDue, snapshotsToPrune, SNAPSHOT_INTERVAL_MS } from './history';
 import { inlineText } from './doc';
-import { parseCsv, planArchiveImport, readImportedFile } from './importer';
+import { archiveImportSteps, pageLinks, parseCsv, planArchiveImport, readImportedFile } from './importer';
 import { markdownToDoc } from './markdown/parse';
 import { docToMarkdown } from './markdown/serialize';
 import { emptyWorkspace, newPageMeta, SCHEMA_VERSION } from './model';
@@ -15,7 +15,9 @@ import {
   bytesToBase64,
   createBackup,
   parseBackup,
+  planRestore,
   referencedFileIds,
+  withRestoredFiles,
   workspaceMarkdownFiles,
 } from './portability';
 import { searchWorkspace } from './search';
@@ -242,6 +244,44 @@ describe('notion and folder imports', () => {
     expect(plan.docs[byTitle('Middlemarch').id]).toEqual({ type: 'doc', content: [{ type: 'paragraph' }] });
   });
 
+  it('needs only the size of a file that is not a page, and gives back where it is', () => {
+    const archive = [
+      { path: 'Trip/Plan.md', data: encode('![Map](map.png)\n\n[Ticket](ticket.pdf)') },
+      { path: 'Trip/map.png', size: 5_000_000_000, index: 1 },
+      { path: 'Trip/ticket.pdf', size: 12, index: 2 },
+      { path: 'Trip/unused.mov', size: 900, index: 3 },
+    ];
+    let m = 0;
+    const steps = archiveImportSteps(emptyWorkspace(), archive, null, () => `p${m++}`, 5);
+    // a step for each page, with how much text has been read
+    expect(steps.next()).toEqual({ done: false, value: archive[0]!.data!.length });
+    const end = steps.next();
+    expect(end.done).toBe(true);
+    const files = (end.value as ReturnType<typeof planArchiveImport<(typeof archive)[number]>>).files;
+    expect(files.map(({ meta, entry }) => [meta.name, meta.size, entry.index])).toEqual([
+      ['map.png', 5_000_000_000, 1],
+      ['ticket.pdf', 12, 2],
+    ]);
+  });
+
+  it('gives rows of the same name their own pages in turn', () => {
+    const table = [
+      { path: `List ${id('a')}.csv`, data: encode('Name,Count\nSame,1\nSame,2\nSame,3\n') },
+      { path: `List/Same ${id('b')}.md`, data: encode('# Same\n\nCount: 1\n\nfirst') },
+      { path: `List/Same ${id('c')}.md`, data: encode('# Same\n\nCount: 2\n\nsecond') },
+    ];
+    let m = 0;
+    const made = planArchiveImport(emptyWorkspace(), table, null, () => `p${m++}`, 5);
+    const list = made.pages.find((page) => page.kind === 'database')!;
+    const rows = made.pages.filter((page) => page.parentId === list.id);
+    const count = list.database!.properties[0]!.id;
+    expect(rows.map((row) => [row.properties[count], inlineText(made.docs[row.id]!.content![0]!)])).toEqual([
+      [1, 'first'],
+      [2, 'second'],
+      [3, ''],
+    ]);
+  });
+
   it('produces pages the insert command accepts', () => {
     const state = run(emptyWorkspace(), { type: 'pages.insert', pages: plan.pages, docs: plan.docs });
     expect(livePages(state.pages)).toHaveLength(7);
@@ -252,6 +292,136 @@ describe('notion and folder imports', () => {
       ['a', 'b "c"', 'd'],
       ['1', '2', '3'],
     ]);
+  });
+});
+
+describe("notion exports that leave the id off a page's folder", () => {
+  const id = (n: number) => String(n).repeat(32).slice(0, 32);
+  const importing = (files: Record<string, string>) => {
+    let n = 0;
+    const entries = Object.entries(files).map(([path, text]) => ({ path, data: encode(text) }));
+    const plan = planArchiveImport(emptyWorkspace(), entries, null, () => `p${n++}`, 5);
+    const titleOf = (pageId: string | null) => plan.pages.find((page) => page.id === pageId)?.title ?? null;
+    return { plan, tree: plan.pages.map((page) => [page.title, titleOf(page.parentId)]).sort() };
+  };
+
+  it('puts the pages in a folder under the page of its name, however deep they go', () => {
+    const { plan, tree } = importing({
+      [`Trip ${id(1)}.md`]: `# Trip\n\n[Packing](Trip/Packing%20${id(2)}.md)`,
+      [`Trip/Packing ${id(2)}.md`]: '# Packing\n\nSocks',
+      [`Trip/Packing/Shoes ${id(3)}.md`]: '# Shoes',
+      [`Trip/Packing/Shoes/Boots ${id(4)}.md`]: '# Boots',
+      'Plain.md': '# Plain',
+      'Plain/Inside.md': '# Inside',
+      'Loose/Note.md': '# Note',
+    });
+    expect(tree).toEqual([
+      ['Boots', 'Shoes'],
+      ['Inside', 'Plain'],
+      ['Loose', null],
+      ['Note', 'Loose'],
+      ['Packing', 'Trip'],
+      ['Plain', null],
+      ['Shoes', 'Packing'],
+      ['Trip', null],
+    ]);
+    // the text of the page is still there, no empty page stands in for its folder
+    const packing = plan.pages.find((page) => page.title === 'Packing')!;
+    expect(plan.docs[packing.id]!.content![0]!.content![0]!.text).toBe('Socks');
+  });
+
+  it('gives a database in a page its own rows', () => {
+    const { plan, tree } = importing({
+      [`Work ${id(1)}.md`]: '# Work',
+      [`Work/Tasks ${id(2)}.csv`]: 'Name,Hours\nPaint,3\nSand,2',
+      [`Work/Tasks/Paint ${id(3)}.md`]: '# Paint\n\nHours: 3\n\nTwo coats',
+      [`Work/Tasks/Paint/Colours ${id(4)}.md`]: '# Colours',
+    });
+    expect(tree).toEqual([
+      ['Colours', 'Paint'],
+      ['Paint', 'Tasks'],
+      ['Sand', 'Tasks'],
+      ['Tasks', 'Work'],
+      ['Work', null],
+    ]);
+    const hours = plan.pages.find((page) => page.title === 'Tasks')!.database!.properties[0]!;
+    expect(plan.pages.find((page) => page.title === 'Paint')!.properties).toEqual({ [hours.id]: 3 });
+  });
+
+  it('keeps relations between databases, by the names of the pages they link to', () => {
+    const { plan } = importing({
+      [`CRM ${id(1)}.md`]: '# CRM',
+      [`CRM/People ${id(2)}_all.csv`]:
+        'Name,Company,Notes\n' +
+        `Ana,"Acme, Inc. (CRM/Companies/Acme,%20Inc%20${id(4)}.md)",Met (twice)\n` +
+        `Bo,"Acme, Inc. (CRM/Companies/Acme,%20Inc%20${id(4)}.md), Beta (labs) (../Companies/Beta%20(labs)%20${id(5)}.md)",\n` +
+        'Cy,,',
+      [`CRM/People/Ana ${id(3)}.md`]: `# Ana\n\nCompany: Acme, Inc. (../Companies/Acme,%20Inc%20${id(4)}.md)\n\nHi`,
+      [`CRM/Companies ${id(6)}.csv`]: 'Name,Size\n"Acme, Inc.",10\nBeta (labs),20',
+      [`CRM/Companies/Acme, Inc ${id(4)}.md`]: '# Acme, Inc.',
+      [`CRM/Companies/Beta (labs) ${id(5)}.md`]: '# Beta (labs)',
+    });
+    const page = (title: string) => plan.pages.find((item) => item.title === title)!;
+    const [company, notes] = page('People').database!.properties;
+    expect(company).toMatchObject({ name: 'Company', type: 'relation', relation: page('Companies').id });
+    expect(company!.options).toEqual([]);
+    expect(notes!.type).not.toBe('relation');
+    expect(page('Ana').properties[company!.id]).toEqual(['Acme, Inc.']);
+    expect(page('Bo').properties[company!.id]).toEqual(['Acme, Inc.', 'Beta (labs)']);
+    expect(page('Cy').properties[company!.id]).toBeUndefined();
+    expect(plan.docs[page('Ana').id]!.content!.map((node) => node.content?.[0]?.text)).toEqual(['Hi']);
+  });
+
+  it('joins relations that link the same pages both ways into a two-way one', () => {
+    const link = (title: string, n: number) => `${title} (${title}%20${id(n)}.md)`;
+    const { plan } = importing({
+      [`Books ${id(1)}.csv`]: `Name,Author,Next\nEmma,${link('Jane', 4)},${link('Persuasion', 3)}\nPersuasion,${link('Jane', 4)},`,
+      [`Books/Emma ${id(2)}.md`]: '# Emma',
+      [`Books/Persuasion ${id(3)}.md`]: '# Persuasion',
+      [`Authors ${id(5)}.csv`]: `Name,Wrote,Favourite\nJane,"${link('Emma', 2)}, ${link('Persuasion', 3)}",${link('Emma', 2)}`,
+      [`Authors/Jane ${id(4)}.md`]: '# Jane',
+    });
+    const props = (title: string) => plan.pages.find((page) => page.title === title)!.database!.properties;
+    const [author, next] = props('Books');
+    const [wrote, favourite] = props('Authors');
+    expect(author!.backProp).toBe(wrote!.id);
+    expect(wrote!.backProp).toBe(author!.id);
+    expect([next!.backProp, favourite!.backProp]).toEqual([undefined, undefined]);
+    expect(next!.relation).toBe(plan.pages.find((page) => page.title === 'Books')!.id);
+  });
+
+  it('reads a relation to pages outside the export by their names', () => {
+    const path = `Networking%20Tracker/Networking%20Tracker/Name%20Name%2035f5a672d5be809aa891dc9bb5660b66.csv`;
+    expect(pageLinks(`Name Name (${path})`)).toEqual([{ title: 'Name Name', path }]);
+    expect(
+      pageLinks(`One (https://www.notion.so/One-0123?pvs=21), Two (Two%20${id(2)}.md)`)?.map(
+        ({ title }) => title,
+      ),
+    ).toEqual(['One', 'Two']);
+    // words that only look a little like one stay words
+    expect(pageLinks('Bread (rye), milk')).toBeNull();
+    expect(pageLinks('See (readme.md)')).toBeNull();
+    const { plan } = importing({ 'Log.csv': `Name,Who\nCall,Name Name (${path})` });
+    const who = plan.pages.find((page) => page.title === 'Log')!.database!.properties[0]!;
+    expect(who.type).toBe('relation');
+    expect(who.relation).toBeUndefined();
+    expect(plan.pages.find((page) => page.title === 'Call')!.properties[who.id]).toEqual(['Name Name']);
+    // a csv merged into a database already there matches the pages by name too
+    expect(parseCsv(`Name,Who\nCall,Name Name (${path})`)[1]).toEqual(['Call', 'Name Name']);
+  });
+
+  it('tells two pages of one name apart by which links to the subpage', () => {
+    const { plan } = importing({
+      [`Notes ${id(1)}.md`]: `# Notes\n\n[One](Notes/One%20${id(3)}.md)`,
+      [`Notes ${id(2)}.md`]: `# Notes\n\n[Two](Notes/Two%20${id(4)}.md)`,
+      [`Notes/One ${id(3)}.md`]: '# One',
+      [`Notes/Two ${id(4)}.md`]: '# Two',
+    });
+    const parent = (title: string) => plan.pages.find((page) => page.title === title)!.parentId;
+    const links = (pageId: string | null) => plan.docs[pageId!]!.content![0]!.content![0]!.attrs!.label;
+    expect(parent('One')).not.toBe(parent('Two'));
+    expect(links(parent('One'))).toBe('One');
+    expect(links(parent('Two'))).toBe('Two');
   });
 });
 
@@ -319,6 +489,77 @@ describe('backups with files', () => {
     });
     state = { ...state, pages: { ...state.pages, c: { ...state.pages.c!, cover: 'attachments/a.png' } } };
     expect([...referencedFileIds(state)].sort()).toEqual(['attachments/a.png', 'attachments/b.png']);
+  });
+
+  it('counts the files a database row holds in a files property as used', async () => {
+    const { defaultDatabase } = await import('./database');
+    const database = defaultDatabase(() => 'x');
+    database.properties = [{ id: 'f', name: 'Files', type: 'files', options: [] }];
+    let state = run(
+      emptyWorkspace(),
+      { type: 'page.create', id: 'db', parentId: null, now: 1, kind: 'database' },
+      { type: 'database.set', id: 'db', database, now: 2 },
+      { type: 'page.create', id: 'row', parentId: 'db', now: 3 },
+      {
+        type: 'page.setProperties',
+        id: 'row',
+        values: { f: ['attachments/a.pdf', 'attachments/b.png'] },
+        now: 4,
+      },
+    );
+    expect([...referencedFileIds(state)].sort()).toEqual(['attachments/a.pdf', 'attachments/b.png']);
+    // the same values on a page that is no row of a database are no files of a files property
+    state = run(state, { type: 'page.create', id: 'loose', parentId: null, now: 5 });
+    state = {
+      ...state,
+      pages: { ...state.pages, loose: { ...state.pages.loose!, properties: { f: ['c.png'] } } },
+    };
+    expect(referencedFileIds(state).has('c.png')).toBe(false);
+  });
+
+  it('points restored rows and covers at the names their files were saved under', async () => {
+    const { defaultDatabase } = await import('./database');
+    const database = defaultDatabase(() => 'x');
+    database.properties = [
+      { id: 'f', name: 'Files', type: 'files', options: [] },
+      { id: 't', name: 'Note', type: 'text', options: [] },
+    ];
+    let state = run(
+      emptyWorkspace(),
+      { type: 'page.create', id: 'db', parentId: null, now: 1, kind: 'database' },
+      { type: 'database.set', id: 'db', database, now: 2 },
+      { type: 'page.create', id: 'row', parentId: 'db', now: 3 },
+      {
+        type: 'page.setProperties',
+        id: 'row',
+        values: { f: ['Dishes/attachments/a.pdf', 'attachments/b.png'], t: 'Dishes/attachments/a.pdf' },
+        now: 4,
+      },
+    );
+    state = {
+      ...state,
+      pages: { ...state.pages, row: { ...state.pages.row!, cover: 'Dishes/attachments/c.png' } },
+    };
+    const parsed = parseBackup(JSON.stringify(createBackup(state, new Date(0))));
+    if (!parsed.ok) throw new Error(parsed.error);
+    const plan = planRestore(emptyWorkspace(), parsed.value, () => 'new');
+    // a vault without these files saved two of them in its own attachments folder
+    const ids = new Map([
+      ['Dishes/attachments/a.pdf', 'attachments/a.pdf'],
+      ['Dishes/attachments/c.png', 'attachments/c.png'],
+    ]);
+    const pages = withRestoredFiles(plan.pages, emptyWorkspace(), ids);
+    const row = pages.find((page) => page.id === 'row')!;
+    // the order stays, a file already where it was is left, and text that looks like a path is no file
+    expect(row.properties).toEqual({
+      f: ['attachments/a.pdf', 'attachments/b.png'],
+      t: 'Dishes/attachments/a.pdf',
+    });
+    expect(row.cover).toBe('attachments/c.png');
+    expect(withRestoredFiles(plan.pages, emptyWorkspace(), new Map())).toBe(plan.pages);
+    // a row restored into a database already in the vault is read by that database's properties
+    const lone = withRestoredFiles([state.pages.row!], state, ids);
+    expect(lone[0]!.properties.f).toEqual(['attachments/a.pdf', 'attachments/b.png']);
   });
 
   it('round trips attachments and still reads version 1 backups', () => {
@@ -472,6 +713,81 @@ describe('relation and formula properties', () => {
     expect(readProperty(prop, '[[A|alias]], [[B]]', () => 'x').value).toEqual(['A', 'B']);
   });
 
+  it('keeps the page limit of a relation and the properties it shows through a save and a load', async () => {
+    const { composeFrontmatter, managedFrontmatter, readPageText, renderPageText } =
+      await import('./vault/pageFile');
+    const database = {
+      properties: [
+        {
+          id: 'rel',
+          name: 'Owner',
+          type: 'relation' as const,
+          options: [],
+          relation: 'people',
+          backProp: 'owns',
+          limit: 1 as const,
+          showProps: ['role', 'team'],
+        },
+        { id: 'free', name: 'Links', type: 'relation' as const, options: [] },
+      ],
+      views: [],
+    };
+    const page = newPageMeta({ id: 'db', parentId: null, title: 'Tasks', kind: 'database', database });
+    const text = renderPageText(
+      composeFrontmatter(managedFrontmatter(page, 'Tasks', null), {}, null),
+      null,
+      '',
+    );
+    expect(text).toContain('limit: 1');
+    expect(readPageText(text).database).toEqual(database);
+    const odd = text.replace('limit: 1', 'limit: 3').replace('- role', '- "bad id!"');
+    expect(readPageText(odd).database!.properties[0]).toEqual({
+      ...database.properties[0],
+      limit: undefined,
+      showProps: ['team'],
+    });
+  });
+
+  it('writes a files property as links to the files and shows their names', async () => {
+    const { readProperty, writeProperty } = await import('./vault/pageFile');
+    const { formatValue } = await import('./database');
+    const prop = { id: 'f', name: 'Docs', type: 'files' as const, options: [] };
+    const written = writeProperty(prop, ['Clients/attachments/brief.pdf', 'logo.png']);
+    expect(written).toEqual(['[[Clients/attachments/brief.pdf]]', '[[logo.png]]']);
+    expect(readProperty(prop, written, () => 'x').value).toEqual([
+      'Clients/attachments/brief.pdf',
+      'logo.png',
+    ]);
+    expect(formatValue(prop, ['Clients/attachments/brief.pdf', 'logo.png'])).toBe('brief.pdf, logo.png');
+  });
+
+  it('keeps the files of a files property in the order they were put in', async () => {
+    const { readProperty, writeProperty } = await import('./vault/pageFile');
+    const { fileIdsInProperties, fileList, stepKey, withFilesAt } = await import('./database');
+    const prop = { id: 'f', name: 'Docs', type: 'files' as const, options: [] };
+    const files = ['b.png', 'attachments/a.pdf', 'c.mp4'];
+    // moved one place earlier, then written and read back in that order
+    const moved = stepKey(files, 'attachments/a.pdf', -1);
+    expect(moved).toEqual(['attachments/a.pdf', 'b.png', 'c.mp4']);
+    expect(readProperty(prop, writeProperty(prop, moved), () => 'x').value).toEqual(moved);
+    // at either end a file stays where it is
+    expect(stepKey(moved, 'attachments/a.pdf', -1)).toBe(moved);
+    expect(stepKey(moved, 'c.mp4', 1)).toBe(moved);
+    // a single path written by hand counts as a list of one
+    expect(fileList('logo.png')).toEqual(['logo.png']);
+    expect(fileList(null)).toEqual([]);
+    const database = {
+      properties: [prop, { id: 't', name: 'Note', type: 'text' as const, options: [] }],
+      views: [],
+    };
+    const row = newPageMeta({ id: 'row', parentId: null, properties: { f: files, t: 'b.png' } });
+    expect(fileIdsInProperties(row.properties, database)).toEqual(files);
+    // only files are moved to where they are now, other values stay as they were
+    const at = withFilesAt(row, database, (path) => (path === 'b.png' ? 'pics/b.png' : path));
+    expect(at.properties).toEqual({ f: ['pics/b.png', 'attachments/a.pdf', 'c.mp4'], t: 'b.png' });
+    expect(withFilesAt(row, database, (path) => path)).toBe(row);
+  });
+
   it('computes formulas from other properties and never stores them', async () => {
     const { valueOf } = await import('./database');
     const { writeProperty } = await import('./vault/pageFile');
@@ -500,6 +816,32 @@ describe('relation and formula properties', () => {
     expect(valueOf(row, 'f', database)).toBe(10);
     expect(valueOf(row, 'g', database)).toBe('Tea: 10');
     expect(writeProperty(database.properties[2]!, 10)).toBeUndefined();
+  });
+
+  it('gives a formula that compares true or false, and filters it as ticked or not', async () => {
+    const { filterOpsFor, matchesFilter, valueOf } = await import('./database');
+    const database = {
+      properties: [
+        { id: 'q', name: 'Count', type: 'number' as const, options: [] },
+        { id: 'f', name: 'Big', type: 'formula' as const, options: [], formula: 'prop("Count") > 2' },
+      ],
+      views: [],
+    };
+    const big = { ...newPageMeta({ id: 'a', parentId: null }), title: 'A', properties: { q: 5 } };
+    const small = { ...newPageMeta({ id: 'b', parentId: null }), title: 'B', properties: { q: 1 } };
+    expect(valueOf(big, 'f', database)).toBe(true);
+    expect(valueOf(small, 'f', database)).toBe(false);
+    expect(filterOpsFor('formula')).toEqual(expect.arrayContaining(['checked', 'unchecked', 'contains']));
+    const ticked = { id: 'x', prop: 'f', op: 'checked' as const, value: null };
+    const unticked = { ...ticked, op: 'unchecked' as const };
+    expect([matchesFilter(big, ticked, database), matchesFilter(small, ticked, database)]).toEqual([
+      true,
+      false,
+    ]);
+    expect([matchesFilter(big, unticked, database), matchesFilter(small, unticked, database)]).toEqual([
+      false,
+      true,
+    ]);
   });
 });
 

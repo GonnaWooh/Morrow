@@ -1,9 +1,11 @@
 import type { Editor } from '@tiptap/core';
 import { RotateCcw } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
+import { croppedFrom, rememberCrop } from '../crops';
 import { t } from '../i18n';
 import { fileUrl, storeFiles } from '../platform/attachments';
 import { getSession } from '../workspace';
+import type { FileId, FileMeta } from '../../core/model';
 import { toast } from '../ui';
 
 // what part of the picture is kept, as fractions of its width and height so it is the same at any size
@@ -81,22 +83,30 @@ export function dragArea(
 }
 
 // a picture in the page cropped right here: the frame is dragged by its edges and corners or moved whole,
-// and a shape can be picked. the cropped picture is saved as a copy, the original stays in the vault and
-// undo brings it back
+// and a shape can be picked. the cropped picture is saved as a copy, the original stays in the vault, and
+// cropping it again can go back to the whole of the original
 export function CropDialog({ editor, pos, onClose }: { editor: Editor; pos: number; onClose: () => void }) {
   const node = editor.state.doc.nodeAt(pos);
-  const fileId = typeof node?.attrs.fileId === 'string' ? node.attrs.fileId : null;
+  const shownId = typeof node?.attrs.fileId === 'string' ? node.attrs.fileId : null;
+  // the picture being cropped, the one in the page or, once asked, the original it was cropped from
+  const [fileId, setFileId] = useState<FileId | null>(shownId);
+  const [original, setOriginal] = useState<FileMeta | null>(null);
   const [url, setUrl] = useState<string | null>(null);
   const [natural, setNatural] = useState<{ width: number; height: number } | null>(null);
   const [area, setArea] = useState<Area>({ x: 0, y: 0, w: 1, h: 1 });
   const [ratio, setRatio] = useState<RatioId>('free');
   const [saving, setSaving] = useState(false);
   const stage = useRef<HTMLDivElement>(null);
+  // how wide the picture in the page is, to show the original at the same scale once it is back
+  const shownWidth = useRef<number | null>(null);
 
   useEffect(() => {
     if (!fileId) return;
     void fileUrl(fileId).then(setUrl);
   }, [fileId]);
+  useEffect(() => {
+    if (shownId) void croppedFrom(shownId).then(setOriginal);
+  }, [shownId]);
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       if (event.key !== 'Escape') return;
@@ -108,6 +118,9 @@ export function CropDialog({ editor, pos, onClose }: { editor: Editor; pos: numb
     return () => window.removeEventListener('keydown', onKey, true);
   }, [onClose]);
 
+  const whole = area.x === 0 && area.y === 0 && area.w === 1 && area.h === 1;
+  // a picture cropped before can go back to the whole of the one it was cropped from
+  const canGoBack = !whole || (original !== null && fileId !== original.id);
   const ratioValue = RATIOS.find((item) => item.id === ratio)?.value ?? null;
   const pictureRatio = natural ? natural.width / natural.height : 1;
 
@@ -141,6 +154,18 @@ export function CropDialog({ editor, pos, onClose }: { editor: Editor; pos: numb
     if (!fileId || !natural || !url) return;
     setSaving(true);
     try {
+      // the whole of the original goes back in the page as it is, no copy of it is made
+      if (whole && fileId !== shownId) {
+        const live = editor.state.doc.nodeAt(pos);
+        if (live?.type.name !== 'image' || live.attrs.fileId !== shownId) throw new Error('moved');
+        const width =
+          typeof live.attrs.width === 'number' && shownWidth.current
+            ? Math.round((live.attrs.width * natural.width) / shownWidth.current)
+            : live.attrs.width;
+        editor.view.dispatch(editor.state.tr.setNodeMarkup(pos, undefined, { ...live.attrs, fileId, width }));
+        onClose();
+        return;
+      }
       const stored = await getSession().getFile(fileId);
       if (!stored) throw new Error('missing');
       const bitmap = await createImageBitmap(new Blob([stored.data], { type: stored.meta.type }));
@@ -165,8 +190,10 @@ export function CropDialog({ editor, pos, onClose }: { editor: Editor; pos: numb
       const ext = type === 'image/jpeg' ? 'jpg' : type.split('/')[1];
       const [meta] = await storeFiles([new File([blob], `${base}-cropped.${ext}`, { type })]);
       if (!meta || editor.isDestroyed) throw new Error('store');
+      // a crop of a crop still goes back to the picture they both came from
+      await rememberCrop(meta, original ?? stored.meta).catch(() => undefined);
       const live = editor.state.doc.nodeAt(pos);
-      if (live?.type.name !== 'image' || live.attrs.fileId !== fileId) throw new Error('moved');
+      if (live?.type.name !== 'image' || live.attrs.fileId !== shownId) throw new Error('moved');
       // a picture given a width keeps showing at the same scale, so the part kept does not grow
       const width =
         typeof live.attrs.width === 'number' ? Math.max(60, Math.round(live.attrs.width * area.w)) : null;
@@ -180,7 +207,6 @@ export function CropDialog({ editor, pos, onClose }: { editor: Editor; pos: numb
     }
   };
 
-  const whole = area.x === 0 && area.y === 0 && area.w === 1 && area.h === 1;
   return (
     <div
       className="dialog-backdrop crop-backdrop"
@@ -194,12 +220,11 @@ export function CropDialog({ editor, pos, onClose }: { editor: Editor; pos: numb
                 src={url}
                 alt=""
                 draggable={false}
-                onLoad={(event) =>
-                  setNatural({
-                    width: event.currentTarget.naturalWidth,
-                    height: event.currentTarget.naturalHeight,
-                  })
-                }
+                onLoad={(event) => {
+                  const { naturalWidth: width, naturalHeight: height } = event.currentTarget;
+                  if (fileId === shownId) shownWidth.current = width;
+                  setNatural({ width, height });
+                }}
               />
               {natural && (
                 <div
@@ -247,10 +272,15 @@ export function CropDialog({ editor, pos, onClose }: { editor: Editor; pos: numb
             className="icon-button"
             aria-label={t('editor.crop.reset')}
             title={t('editor.crop.reset')}
-            disabled={whole}
+            disabled={!canGoBack}
             onClick={() => {
               setRatio('free');
               setArea({ x: 0, y: 0, w: 1, h: 1 });
+              if (whole && original) {
+                setNatural(null);
+                setUrl(null);
+                setFileId(original.id);
+              }
             }}
           >
             <RotateCcw size={15} />
@@ -262,7 +292,7 @@ export function CropDialog({ editor, pos, onClose }: { editor: Editor; pos: numb
           <button
             type="button"
             className="button primary"
-            disabled={whole || saving || !natural}
+            disabled={(whole && fileId === shownId) || saving || !natural}
             onClick={() => void apply()}
           >
             {t('editor.crop.apply')}

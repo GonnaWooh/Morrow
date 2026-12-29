@@ -1,12 +1,13 @@
 /* columns */
 
 .prose .columns {
-  display: grid;
-  grid-template-columns: repeat(var(--columns, 2), minmax(0, 1fr));
+  display: flex;
   gap: 28px;
   margin: 8px 0;
 }
 .prose .column {
+  /* a column's share of the row, the preview while its edge is dragged and then the share it was given */
+  flex: var(--column-preview, var(--column-width, 1)) 1 0;
   min-width: 0;
   position: relative;
 }
@@ -25,7 +26,10 @@
 
 @media (max-width: 720px) {
   .prose .columns {
-    grid-template-columns: 1fr;
+    flex-direction: column;
+  }
+  .prose .column {
+    flex: none;
   }
 }
 
@@ -284,7 +288,8 @@
   padding: 6px 8px;
   border-bottom: 1px solid var(--border);
 }
-.media-pdf .pdf-highlight[aria-pressed='true'] {
+.media-pdf .pdf-mode[aria-pressed='true'],
+.media-pdf .pdf-full-button[aria-pressed='true'] {
   background: var(--accent-soft, var(--hover));
   border-color: var(--accent);
   color: var(--accent);
@@ -312,6 +317,183 @@
 }
 .media-pdf.is-loading {
   min-height: 120px;
+}
+/* pdf.js names its pages .page like morrow's own page, whose width they must not take */
+.media-pdf .pdfViewer .page {
+  max-width: none;
+}
+/* the pdf over the whole window, with its name in the bar */
+.media-pdf .pdf-name {
+  display: none;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
+}
+.pdf-full {
+  position: fixed;
+  inset: 0;
+  z-index: 70;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg);
+}
+.pdf-full .pdf-bar {
+  flex: none;
+  padding: 8px 12px;
+  background: var(--surface, var(--bg));
+}
+.pdf-full .pdf-name {
+  display: block;
+  margin-right: 8px;
+}
+.media-pdf.pdf-full .pdf-frame {
+  flex: 1;
+  height: auto;
+}
+/* text being written on a page shows where it goes */
+.media-pdf.is-writing .pdf-scroll {
+  cursor: text;
+}
+/* sticky notes stand over the page. pdf.js's own icons for the ones in a file are pictures of its viewer app, which
+   morrow shows instead of */
+.media-pdf .annotationLayer .textAnnotation,
+.media-pdf .annotationLayer .textAnnotation + .annotationCommentButton {
+  display: none;
+}
+.pdf-stickies {
+  position: absolute;
+  inset: 0;
+  z-index: 6;
+  pointer-events: none;
+}
+.pdf-stickies.is-placing {
+  pointer-events: auto;
+  cursor: copy;
+}
+.pdf-sticky {
+  position: absolute;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: 5px;
+  background: none;
+  pointer-events: auto;
+  cursor: pointer;
+  touch-action: none;
+}
+.pdf-sticky svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+  fill: none;
+  stroke: rgb(0 0 0 / 62%);
+  stroke-width: 1.6;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  filter: drop-shadow(0 1px 1.5px rgb(0 0 0 / 28%));
+}
+.pdf-sticky .paper {
+  fill: var(--paper);
+}
+.pdf-sticky:hover,
+.pdf-sticky.is-open {
+  transform: scale(1.12);
+}
+.pdf-sticky:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+/* the picture for the note of a highlight, which pdf.js leaves to its own viewer app to name */
+.media-pdf {
+  --comment-edit-button-icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M4 3h16a1 1 0 0 1 1 1v11l-6 6H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1z'/%3E%3Cpath d='M21 15h-5a1 1 0 0 0-1 1v5'/%3E%3Cpath d='M7.5 8.5h9M7.5 12.5h5'/%3E%3C/svg%3E");
+}
+/* writing a note on what is highlighted, and a note shown beside its button */
+.pdf-note-dialog,
+.pdf-note-popup {
+  position: fixed;
+  z-index: 80;
+  width: 280px;
+  padding: 10px;
+  font-size: 13px;
+}
+.pdf-note-dialog textarea {
+  display: block;
+  width: 100%;
+  min-height: 84px;
+  resize: vertical;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 6px 8px;
+  background: var(--bg);
+  color: var(--text);
+  font: inherit;
+}
+.pdf-note-dialog textarea:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+.pdf-note-replies p {
+  margin: 8px 0 0;
+  padding-left: 8px;
+  border-left: 2px solid var(--border);
+  color: var(--text-muted);
+  white-space: pre-wrap;
+}
+.pdf-note-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 6px;
+  margin-top: 8px;
+}
+.pdf-note-popup {
+  white-space: pre-wrap;
+  pointer-events: none;
+}
+.pdf-note-dialog[hidden],
+.pdf-note-popup[hidden],
+.pdf-note-actions [hidden] {
+  display: none;
+}
+/* a video and a post on x sit in a frame of their own, which has the width it was dragged to, rather than in the box
+   other players fill the page with */
+.media-block.media-youtube,
+.media-block.media-post {
+  border: 0;
+  border-radius: 0;
+  background: none;
+}
+.prose .image-frame.media-frame {
+  width: 100%;
+}
+.prose .media-post .image-frame.media-frame {
+  max-width: min(100%, 550px);
+}
+.media-youtube .media-content {
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+.media-youtube iframe {
+  height: auto;
+  aspect-ratio: 16 / 9;
+}
+/* a video kept elsewhere on the computer, at its own size or the width it was dragged to */
+.prose .image-frame video {
+  display: block;
+  max-width: 100%;
+  max-height: 80vh;
+  border-radius: var(--radius);
+}
+.prose .image-frame[style*='width'] video {
+  width: 100%;
+  max-height: none;
+}
+.image-block.is-resizing iframe,
+.image-block.is-resizing video {
+  pointer-events: none;
 }
 .media-block .file-block.is-compact {
   border: 0;
@@ -422,6 +604,9 @@
     --selection: transparent;
     color-scheme: light !important;
   }
+  .prose .commented {
+    box-shadow: none !important;
+  }
   .prose .ProseMirror-selectednode,
   .prose .is-selected {
     outline: none !important;
@@ -445,6 +630,8 @@
   .pane,
   .view,
   .page-scroll,
+  .peek-backdrop,
+  .peek,
   .page,
   .editor-host,
   .editor-surface,
@@ -470,7 +657,8 @@
   .code-language,
   .backlinks,
   .page-outline,
-  .find-bar {
+  .find-bar,
+  .comment-layer {
     display: none !important;
   }
   .page {
@@ -502,7 +690,6 @@
   height: 46px;
   border-bottom: 1px solid var(--border);
   background: var(--bg-sidebar);
-  -webkit-app-region: drag;
 }
 /* reaches over the bar's bottom border, so the active tab can cover it */
 .tab-strip {
@@ -515,9 +702,6 @@
   overflow-x: auto;
   overflow-y: hidden;
   scrollbar-width: none;
-}
-.tab-strip > * {
-  -webkit-app-region: no-drag;
 }
 .tab {
   display: flex;
@@ -590,7 +774,6 @@
 /* sits on the same line as the middle of the tabs, outside the strip so it stays in view */
 .tab-new {
   flex: none;
-  -webkit-app-region: no-drag;
   align-self: flex-end;
   margin: 0 0 2px 2px;
 }
@@ -611,8 +794,19 @@
 /* a pdf of a split tab shows only the side with the page */
 html[data-print-pane='main'] .pane[data-pane='side'],
 html[data-print-pane='side'] .pane[data-pane='main'],
+html[data-print-pane='peek'] .main,
+html.is-printing:not([data-print-pane='peek']) .peek-backdrop,
 html.is-printing .split-resizer {
   display: none !important;
+}
+html.is-printing .peek-backdrop {
+  position: static;
+  padding: 0;
+}
+html.is-printing .peek {
+  max-width: none;
+  border: 0;
+  box-shadow: none;
 }
 /* the pointer lets go of whatever it was hovering, so no hover highlight is printed */
 html.is-printing body {
@@ -690,6 +884,15 @@ html.is-printing body {
 }
 .db-column.color-purple {
   --solid: var(--solid-purple);
+}
+.db-column.color-cyan {
+  --solid: var(--solid-cyan);
+}
+.db-column.color-indigo {
+  --solid: var(--solid-indigo);
+}
+.db-column.color-lime {
+  --solid: var(--solid-lime);
 }
 .db-column.color-pink {
   --solid: var(--solid-pink);
@@ -778,6 +981,24 @@ html.is-printing body {
 .relation-chip.is-missing {
   color: var(--text-faint);
   cursor: default;
+}
+/* properties of a linked row shown after its name, set in the relation's settings */
+.relation-chip-prop {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding-left: 5px;
+  border-left: 1px solid var(--border-strong);
+  color: var(--text-muted);
+  font-size: var(--text-xs);
+  text-decoration: none;
+}
+.relation-chip-prop .chip {
+  line-height: 1.3;
+}
+.relation-show-list {
+  max-height: 180px;
+  margin-top: 0;
 }
 .relation-list {
   list-style: none;
@@ -882,6 +1103,11 @@ html.is-printing body {
 .prose .inline-database .db-table td:last-child {
   border-right: 0;
 }
+/* the colours the view's rules give rows and cells still show, see .db-table tr.has-tint */
+.prose .inline-database .db-table tr.has-tint > td,
+.prose .inline-database .db-table tr > td.has-tint {
+  background-image: linear-gradient(var(--db-tint), var(--db-tint));
+}
 .prose .inline-database .db-table th {
   padding: 0 8px;
   font-weight: 500;
@@ -906,7 +1132,6 @@ html.is-printing body {
   display: block;
   width: 100%;
   aspect-ratio: 16 / 9;
-  border-radius: 8px;
   overflow: hidden;
   background: var(--bg-subtle, #000);
 }
@@ -937,11 +1162,11 @@ html.is-printing body {
   flex-direction: column;
   align-items: flex-start;
   gap: 6px;
-  max-width: 550px;
   padding: 14px 16px;
   border: 1px solid var(--border);
   border-radius: 12px;
   color: inherit;
+  text-align: left;
   text-decoration: none;
 }
 .post-card:hover {
@@ -958,7 +1183,6 @@ html.is-printing body {
 .post-frame {
   display: block;
   width: 100%;
-  max-width: 550px;
   height: 500px;
   border: 0;
 }
@@ -986,6 +1210,45 @@ html.is-printing body {
   gap: 6px;
   padding: 4px 0;
   font-weight: 500;
+}
+.db-group-toggle {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-weight: inherit;
+  text-align: left;
+}
+
+/* what the head of a group works out over its rows, a count unless the view picks another. with none picked
+   it says Calculate only on hover, as a table's foot does */
+.db-group-calc {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
+  padding: 1px 6px;
+  border-radius: var(--radius-sm);
+  color: var(--text-faint);
+  font-size: var(--text-sm);
+  font-weight: 400;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+button.db-group-calc:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+.db-group-calc-pick {
+  color: var(--text-muted);
+  opacity: 0;
+}
+.db-group-head:hover .db-group-calc-pick,
+.db-column-head:hover .db-group-calc-pick,
+.db-group-calc:focus-visible .db-group-calc-pick {
+  opacity: 1;
+}
+.db-column-head .db-group-calc {
+  margin-left: auto;
 }
 .db-group-chevron {
   color: var(--text-faint);
@@ -1161,16 +1424,123 @@ html.is-printing body {
   min-width: 0;
 }
 
+/* a chart view: bars, a line or a donut drawn at the width of the view, marks in the text shade of their colour */
+.db-chart {
+  margin: 8px 0;
+  min-width: 0;
+}
+.db-chart-caption {
+  margin: 0 0 6px;
+}
+.db-chart-svg {
+  display: block;
+  overflow: visible;
+}
+.db-chart-grid {
+  stroke: var(--border);
+  stroke-width: 1;
+}
+.db-chart-grid.is-zero {
+  stroke: var(--border-strong);
+}
+.db-chart-tick {
+  fill: var(--text-muted);
+  font: 11px var(--font-ui);
+}
+.db-chart-svg rect:hover,
+.db-chart-svg circle:hover {
+  filter: brightness(1.15);
+}
+.db-chart-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 14px;
+  list-style: none;
+  margin: 8px 0 0;
+  padding: 0;
+  font-size: var(--text-sm);
+}
+.db-chart-legend.is-column {
+  flex-direction: column;
+  margin: 0;
+}
+.db-chart-legend li {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.db-chart-legend-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.db-chart-value {
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+.db-chart-dot {
+  flex: none;
+  width: 9px;
+  height: 9px;
+  border-radius: 999px;
+}
+.db-chart-donut {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 24px;
+}
+.db-chart-donut svg {
+  flex: none;
+  width: 220px;
+  height: 220px;
+}
+.db-chart-donut-total {
+  fill: var(--text);
+  font: 650 11px var(--font-ui);
+}
+.db-chart-settings {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.db-chart-settings .segmented {
+  align-self: flex-start;
+}
+/* the palettes that are not one colour show a few of the colours they give */
+.menu-swatch.db-chart-palette-auto {
+  background: conic-gradient(var(--c-gray-text) 0 33%, var(--c-blue-text) 0 66%, var(--c-green-text) 0);
+}
+.menu-swatch.db-chart-palette-colorful {
+  background: conic-gradient(
+    var(--c-blue-text) 0 25%,
+    var(--c-orange-text) 0 50%,
+    var(--c-green-text) 0 75%,
+    var(--c-purple-text) 0
+  );
+}
+.menu-swatch.db-chart-palette-colorless {
+  background: var(--c-gray-text);
+}
+
 /* a website shown in the page, loaded only when asked */
+.web-embed-block {
+  margin: 8px 0;
+}
 .web-embed {
   position: relative;
-  margin: 8px 0;
+  max-width: 100%;
+  margin: 0 auto;
   border: 1px solid var(--border);
   border-radius: var(--radius);
   overflow: hidden;
   background: var(--surface);
 }
-.web-embed.ProseMirror-selectednode {
+.web-embed-block.ProseMirror-selectednode {
+  outline: none;
+}
+.web-embed-block.ProseMirror-selectednode > .web-embed {
   outline: 2px solid var(--accent);
 }
 .web-embed-bar {
@@ -1211,8 +1581,26 @@ html.is-printing body {
   height: 8px;
   cursor: ns-resize;
 }
+/* a website without its bar and border, only what it draws itself */
+.web-embed.is-clean {
+  border: 0;
+  border-radius: 0;
+  background: none;
+}
+.web-embed.is-clean > .web-embed-bar {
+  display: none;
+}
+.web-embed.is-clean > .web-embed-body,
+.web-embed.is-clean iframe {
+  background: none;
+}
+.web-embed-block.is-resizing iframe {
+  pointer-events: none;
+}
 
 /* a link as a card with its page's title and description. it is a link, without a link's underline */
+.prose a.post-card,
+.prose a.post-card *,
 .prose a.bookmark-card,
 .prose a.bookmark-card *,
 .prose a.link-mention {
@@ -1314,4 +1702,239 @@ html.is-printing body {
 .synced-block .synced-block-body {
   outline: none;
   min-height: 1.5em;
+}
+
+/* the icon of the site a link goes to, or a globe */
+.site-icon {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 14px;
+}
+.site-icon img {
+  width: 14px;
+  height: 14px;
+  border-radius: 3px;
+  object-fit: contain;
+}
+/* an icon that is all black can't be seen on a dark page, nor an all white one on a light page */
+:root[data-theme='dark'] .site-icon[data-tone='dark'] img,
+:root:not([data-theme='dark']) .site-icon[data-tone='light'] img {
+  filter: invert(1);
+}
+/* a website that won't be shown in another page: what it is and a button to open it in the browser */
+.web-embed-refused {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  justify-content: center;
+  gap: 8px;
+  height: 100%;
+  padding: 20px 24px;
+  box-sizing: border-box;
+}
+.web-embed-refused-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-weight: 600;
+}
+.web-embed-refused-text {
+  max-width: 560px;
+  color: var(--text-muted);
+  font-size: 13px;
+}
+
+/* a synced block whose block was deleted in its own page */
+.prose .page-embed-gone {
+  margin: 0;
+  color: var(--text-faint);
+  font-size: 0.9em;
+  font-style: italic;
+}
+
+/* a group split again by a second property, its sub-groups set in under it, and a board's lanes */
+.db-subgroup {
+  margin-left: 18px;
+}
+.db-subgroup .db-group-head {
+  font-size: var(--text-sm);
+}
+.db-lanes {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.db-lane > .db-group-head {
+  margin-bottom: 6px;
+}
+
+/* the foot of a table, what each column works out. a column without one says Calculate only on hover */
+.db-totals td {
+  border-top: 1px solid var(--border);
+  padding: 0;
+}
+.db-total {
+  display: flex;
+  justify-content: flex-end;
+  align-items: baseline;
+  gap: 6px;
+  width: 100%;
+  min-height: 30px;
+  padding: 4px 8px;
+  border: 0;
+  background: none;
+  color: var(--text);
+  font: inherit;
+  font-size: var(--text-sm);
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+}
+.db-total:disabled {
+  cursor: default;
+}
+.db-total:not(:disabled):hover {
+  background: var(--hover);
+}
+.db-total-kind {
+  color: var(--muted);
+  font-size: var(--text-xs, 0.75rem);
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+}
+.db-total-pick {
+  color: var(--muted);
+  opacity: 0;
+}
+.db-table:hover .db-total-pick,
+.db-total:focus-visible .db-total-pick {
+  opacity: 1;
+}
+
+/* tabs: a bar of titles over the panels, only the picked panel shows */
+.prose .tabs-block {
+  margin: 0.6em 0;
+}
+.prose .tabs-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 2px;
+  border-bottom: 1px solid var(--border);
+  font-family: var(--font-ui);
+  font-size: var(--text-sm);
+  user-select: none;
+}
+.prose .tabs-item {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+.prose .tabs-tab,
+.prose .tabs-add,
+.prose .tabs-close {
+  border: 0;
+  background: none;
+  color: var(--text-muted);
+  font: inherit;
+  cursor: pointer;
+}
+.prose .tabs-tab {
+  padding: 6px 10px;
+  margin-bottom: -1px;
+  border-bottom: 2px solid transparent;
+  border-radius: var(--radius-sm) var(--radius-sm) 0 0;
+}
+.prose .tabs-tab:hover {
+  color: var(--text);
+  background: var(--hover);
+}
+.prose .tabs-tab.is-active {
+  color: var(--text);
+  font-weight: 600;
+  border-bottom-color: var(--text);
+}
+.prose .tabs-close {
+  position: absolute;
+  top: 2px;
+  right: 2px;
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  line-height: 14px;
+  border-radius: 50%;
+  font-size: 13px;
+  opacity: 0;
+}
+.prose .tabs-item:hover .tabs-close,
+.prose .tabs-close:focus-visible {
+  opacity: 1;
+}
+.prose .tabs-close:hover,
+.prose .tabs-add:hover {
+  color: var(--text);
+  background: var(--hover);
+}
+.prose .tabs-add {
+  padding: 4px 8px;
+  margin-bottom: 3px;
+  border-radius: var(--radius-sm);
+  opacity: 0;
+}
+.prose .tabs-block:hover .tabs-add,
+.prose .tabs-add:focus-visible {
+  opacity: 1;
+}
+.prose .tabs-rename {
+  width: 12ch;
+  margin: 3px 4px 4px;
+  padding: 2px 6px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  background: var(--bg);
+  color: var(--text);
+  font: inherit;
+}
+.prose .tabs-panels {
+  padding-top: 0.4em;
+}
+.prose .tabs-panels > .tabs-panel {
+  display: none;
+}
+.prose .tabs-panels[data-active='1'] > .tabs-panel:nth-child(1),
+.prose .tabs-panels[data-active='2'] > .tabs-panel:nth-child(2),
+.prose .tabs-panels[data-active='3'] > .tabs-panel:nth-child(3),
+.prose .tabs-panels[data-active='4'] > .tabs-panel:nth-child(4),
+.prose .tabs-panels[data-active='5'] > .tabs-panel:nth-child(5),
+.prose .tabs-panels[data-active='6'] > .tabs-panel:nth-child(6),
+.prose .tabs-panels[data-active='7'] > .tabs-panel:nth-child(7),
+.prose .tabs-panels[data-active='8'] > .tabs-panel:nth-child(8),
+.prose .tabs-panels[data-active='9'] > .tabs-panel:nth-child(9),
+.prose .tabs-panels[data-active='10'] > .tabs-panel:nth-child(10),
+.prose .tabs-panels[data-active='11'] > .tabs-panel:nth-child(11),
+.prose .tabs-panels[data-active='12'] > .tabs-panel:nth-child(12),
+.prose .tabs-panels[data-active='13'] > .tabs-panel:nth-child(13),
+.prose .tabs-panels[data-active='14'] > .tabs-panel:nth-child(14),
+.prose .tabs-panels[data-active='15'] > .tabs-panel:nth-child(15),
+.prose .tabs-panels[data-active='16'] > .tabs-panel:nth-child(16),
+.prose .tabs-panels[data-active='17'] > .tabs-panel:nth-child(17),
+.prose .tabs-panels[data-active='18'] > .tabs-panel:nth-child(18),
+.prose .tabs-panels[data-active='19'] > .tabs-panel:nth-child(19),
+.prose .tabs-panels[data-active='20'] > .tabs-panel:nth-child(20),
+.prose .tabs-panels[data-active='21'] > .tabs-panel:nth-child(21),
+.prose .tabs-panels[data-active='22'] > .tabs-panel:nth-child(22),
+.prose .tabs-panels[data-active='23'] > .tabs-panel:nth-child(23),
+.prose .tabs-panels[data-active='24'] > .tabs-panel:nth-child(24),
+.prose .tabs-panels[data-active='25'] > .tabs-panel:nth-child(25),
+.prose .tabs-panels[data-active='26'] > .tabs-panel:nth-child(26),
+.prose .tabs-panels[data-active='27'] > .tabs-panel:nth-child(27),
+.prose .tabs-panels[data-active='28'] > .tabs-panel:nth-child(28),
+.prose .tabs-panels[data-active='29'] > .tabs-panel:nth-child(29),
+.prose .tabs-panels[data-active='30'] > .tabs-panel:nth-child(30) {
+  display: block;
+}
+.prose .tabs-item:has(.tabs-close) .tabs-tab {
+  padding-right: 20px;
 }

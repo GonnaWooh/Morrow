@@ -1,5 +1,6 @@
 import { Check, ChevronsUpDown, Search } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
+import type { ColorName } from '../../core/model';
 import { foldText } from '../../core/search';
 import { Popover } from './Popover';
 import { t } from '../i18n';
@@ -9,6 +10,12 @@ export interface SelectOption<T extends string> {
   label: string;
   // a second line, such as who makes a model
   detail?: string;
+  // a colour shown before its name
+  swatch?: ColorName;
+}
+
+function Swatch({ color }: { color: ColorName }) {
+  return <span className="menu-swatch" style={{ background: `var(--c-${color}-text)` }} aria-hidden="true" />;
 }
 
 // a dropdown drawn by morrow, the same on every system, with a search box once the list gets long
@@ -20,6 +27,9 @@ export function Select<T extends string>({
   placeholder = 'Choose',
   footer,
   disabled,
+  className = 'select-button',
+  note,
+  onOpen,
 }: {
   value: T | null;
   options: Array<SelectOption<T>>;
@@ -30,6 +40,11 @@ export function Select<T extends string>({
   // an extra action under the list, such as typing a name that is not listed
   footer?: { label: string; onSelect: () => void };
   disabled?: boolean;
+  className?: string;
+  // said in the list while it has nothing to choose, such as that it is still loading
+  note?: string;
+  // for a list that is only fetched once someone looks at it
+  onOpen?: () => void;
 }) {
   const [anchor, setAnchor] = useState<HTMLButtonElement | null>(null);
   const current = options.find((option) => option.value === value);
@@ -37,20 +52,28 @@ export function Select<T extends string>({
     <>
       <button
         type="button"
-        className="select-button"
+        className={className}
         aria-label={label}
         aria-haspopup="listbox"
         aria-expanded={anchor !== null}
         disabled={disabled}
-        onClick={(event) => setAnchor(anchor ? null : event.currentTarget)}
+        onClick={(event) => {
+          if (!anchor) onOpen?.();
+          setAnchor(anchor ? null : event.currentTarget);
+        }}
       >
         <span className={current || value ? '' : 'select-placeholder'}>
+          {current?.swatch && <Swatch color={current.swatch} />}
           {current?.label ?? value ?? placeholder}
         </span>
         <ChevronsUpDown size={14} />
       </button>
       {anchor && (
         <SelectList
+          // a list that arrives while it is open starts over, at what is picked and with its search
+          key={options.length === 0 ? 'empty' : 'list'}
+          note={note}
+          placement={className === 'select-button' ? 'bottom-end' : 'bottom-start'}
           anchor={anchor}
           label={label}
           value={value}
@@ -74,10 +97,14 @@ function SelectList<T extends string>({
   value,
   options,
   footer,
+  note,
+  placement,
   onClose,
   onPick,
 }: {
   anchor: HTMLElement;
+  note?: string;
+  placement: 'bottom-end' | 'bottom-start';
   label: string;
   value: T | null;
   options: Array<SelectOption<T>>;
@@ -116,13 +143,7 @@ function SelectList<T extends string>({
   };
 
   return (
-    <Popover
-      anchor={anchor}
-      onClose={onClose}
-      label={label}
-      className="select-popover"
-      placement="bottom-end"
-    >
+    <Popover anchor={anchor} onClose={onClose} label={label} className="select-popover" placement={placement}>
       <div
         className="select-body"
         style={{ width: Math.max(anchor.offsetWidth, 240) }}
@@ -145,6 +166,11 @@ function SelectList<T extends string>({
             />
           </label>
         )}
+        {options.length === 0 && note && (
+          <p className="select-note" role="status">
+            {note}
+          </p>
+        )}
         <ul className="select-options" role="listbox" aria-label={label} ref={list}>
           {shown.map((option, index) => (
             <li key={option.value}>
@@ -157,6 +183,7 @@ function SelectList<T extends string>({
                 onMouseMove={() => index !== at && setActive(index)}
                 onClick={() => onPick(option.value)}
               >
+                {option.swatch && <Swatch color={option.swatch} />}
                 <span className="select-option-text">
                   <span>{option.label}</span>
                   {option.detail && <span className="select-option-detail">{option.detail}</span>}

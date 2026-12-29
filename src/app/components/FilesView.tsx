@@ -5,9 +5,11 @@ import {
   Image as ImageIcon,
   Music,
   Paperclip,
+  Trash2,
   Video,
 } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
+import { fileIdsInProperties, findDatabaseOf } from '../../core/database';
 import { fileIdsInDoc } from '../../core/doc';
 import { displayTitle } from '../../core/model';
 import type { FileMeta, PageMeta } from '../../core/model';
@@ -16,6 +18,7 @@ import { t } from '../i18n';
 import { fileUrl, formatBytes } from '../platform/attachments';
 import { desktop } from '../platform/desktop';
 import { openPage } from '../router';
+import { confirmAction, toast } from '../ui';
 import { getSession, useWorkspace } from '../workspace';
 import { relativeTime, useShowMore } from './primitives';
 import { TopBar } from './TopBar';
@@ -34,6 +37,9 @@ export function FilesView() {
   const state = useWorkspace();
   const [files, setFiles] = useState<FileMeta[] | null>(null);
   const [kind, setKind] = useState<Kind>('all');
+  // read again when pages change, and when a file arrives or goes, deleted in the vault folder or from here
+  const [listed, setListed] = useState(0);
+  useEffect(() => getSession().onFilesChange(() => setListed((count) => count + 1)), []);
   useEffect(() => {
     let live = true;
     void getSession()
@@ -43,14 +49,18 @@ export function FilesView() {
     return () => {
       live = false;
     };
-  }, [state.docs]);
+  }, [state.docs, state.pages, listed]);
   const usedBy = useMemo(() => {
     const map = new Map<string, PageMeta[]>();
     for (const page of livePages(state.pages)) {
       const doc = state.docs[page.id];
-      if (!doc) continue;
+      // a file a row holds only in a files property is used by that row too
+      const held = [
+        ...(doc ? fileIdsInDoc(doc) : []),
+        ...fileIdsInProperties(page.properties, findDatabaseOf(state, page)?.database),
+      ];
       // by where each file is now, its folder may have been renamed with a page
-      for (const fileId of new Set(fileIdsInDoc(doc))) {
+      for (const fileId of new Set(held)) {
         const id = getSession().currentFileId(fileId);
         map.set(id, [...(map.get(id) ?? []), page]);
       }
@@ -179,6 +189,29 @@ function FileCard({ file, pages }: { file: FileMeta; pages: PageMeta[] }) {
           >
             <FolderOpen size={14} />
           </button>
+          {/* a file no page uses can be deleted right here */}
+          {pages.length === 0 && (
+            <button
+              type="button"
+              className="icon-button small"
+              aria-label={t('files.delete')}
+              title={t('files.delete')}
+              onClick={() =>
+                confirmAction({
+                  title: t('files.deleteTitle', { name: file.name }),
+                  body: t('files.deleteBody'),
+                  confirmLabel: t('files.delete'),
+                  danger: true,
+                  onConfirm: () =>
+                    void getSession()
+                      .deleteFiles([file.id])
+                      .catch(() => toast(t('files.deleteFailed'), { tone: 'error' })),
+                })
+              }
+            >
+              <Trash2 size={14} />
+            </button>
+          )}
         </div>
       )}
     </li>

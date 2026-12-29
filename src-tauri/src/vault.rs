@@ -6,6 +6,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Mutex};
 use std::time::Duration;
@@ -15,6 +16,8 @@ const MAX_DEPTH: usize = 64;
 const MAX_TEXT_BYTES: u64 = 32 * 1024 * 1024;
 // a vault's name, long enough for any real one
 const MAX_NAME: usize = 80;
+// a vault's icon, an emoji or one of morrow's flat icons, which are all far shorter
+const MAX_ICON: usize = 64;
 pub const MAX_FILE_BYTES: u64 = 1024 * 1024 * 1024;
 const TEMP_MARK: &str = ".morrow-tmp-";
 
@@ -30,6 +33,82 @@ type HashCache = HashMap<PathBuf, (u64, f64, String)>;
 static HASHES: Mutex<Option<HashCache>> = Mutex::new(None);
 
 pub type Result<T> = std::result::Result<T, String>;
+
+// a markdown file opened by itself, from a folder that is no vault. the folder it is in stands for the vault,
+// but nothing else in there is read or changed, and what morrow keeps for a vault goes with the app's own files
+struct Single {
+    // the file's name now, a new title renames it
+    name: String,
+    aside: PathBuf,
+}
+static SINGLE: Mutex<Option<Single>> = Mutex::new(None);
+
+pub fn open_single(file: &Path) {
+    let key = hex(&Sha256::digest(file.to_string_lossy().as_bytes()));
+    if let Ok(mut single) = SINGLE.lock() {
+        *single = Some(Single {
+            name: base_name(file),
+            aside: paths::data_dir().join("files").join(&key[..16]),
+        });
+    }
+}
+
+// the name of the one file that is open, None for a vault
+pub fn single_name() -> Option<String> {
+    SINGLE
+        .lock()
+        .ok()?
+        .as_ref()
+        .map(|single| single.name.clone())
+}
+
+// the folder morrow's own .morrow is in, the vault itself but for a file opened by itself
+fn own_root(root: &Path) -> PathBuf {
+    SINGLE
+        .lock()
+        .ok()
+        .and_then(|single| single.as_ref().map(|single| single.aside.clone()))
+        .unwrap_or_else(|| root.to_path_buf())
+}
+
+fn is_own(relative: &str) -> bool {
+    relative == ".morrow" || relative.starts_with(".morrow/")
+}
+
+// with one file open the only page that can be written or renamed is that file
+fn single_allows(op: &VaultOp) -> bool {
+    let Some(name) = single_name() else {
+        return true;
+    };
+    let fine = |path: &str| is_own(path) || path == name;
+    match op {
+        VaultOp::Write { path, .. } => fine(path),
+        // it is only renamed where it is
+        VaultOp::Rename { from, to, .. } => {
+            (is_own(from) && is_own(to)) || (from == &name && !to.contains('/') && is_page(to))
+        }
+        VaultOp::Remove { path } | VaultOp::Delete { path } | VaultOp::Rmdir { path } => {
+            is_own(path)
+        }
+        VaultOp::Mkdir { .. } => true,
+    }
+}
+
+// the vault a file is in and where it is there, of the vaults that were opened before. a folder that only
+// looks like a vault is not opened as one, its plugins would run without being asked for
+pub fn vault_of(file: &Path) -> Option<(String, String)> {
+    let file = dunce::canonicalize(file).ok()?;
+    read_list()
+        .recent
+        .into_iter()
+        .filter_map(|(path, _)| {
+            let root = dunce::canonicalize(&path).ok()?;
+            let relative = to_relative(&root, &file);
+            (!relative.is_empty() && !is_hidden(&relative)).then_some((path, relative))
+        })
+        // of a vault inside another the inner one
+        .min_by_key(|(_, relative)| relative.len())
+}
 
 fn err(error: impl std::fmt::Display) -> String {
     error.to_string()
@@ -92,6 +171,15 @@ fn exists(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok()
 }
 
+// two spellings of one file, in other cases or with its accents written another way, where the disk takes those
+// for the same name. two files are never one, also on a disk that keeps such names apart
+fn same_file(one: &Path, other: &Path) -> bool {
+    match (dunce::canonicalize(one), dunce::canonicalize(other)) {
+        (Ok(one), Ok(other)) => one == other,
+        _ => false,
+    }
+}
+
 fn base_name(path: &Path) -> String {
     path.file_name()
         .map(|name| name.to_string_lossy().into_owned())
@@ -112,13 +200,49 @@ fn display_name(root: &Path) -> String {
         .unwrap_or_else(|| base_name(root))
 }
 
+// an icon a vault can be given: an emoji or one of morrow's flat icons. a picture of its own is left out, as
+// it is kept inside that vault and could not be shown in the menu while another vault is open
+fn clean_icon(icon: &str) -> Option<String> {
+    let icon = icon.trim();
+    (!icon.is_empty()
+        && icon.chars().count() <= MAX_ICON
+        && !icon.starts_with("emoji:")
+        && !icon.chars().any(char::is_control))
+    .then(|| icon.to_string())
+}
+
+fn icon_in(raw: &Value) -> Option<String> {
+    raw["icon"].as_str().and_then(clean_icon)
+}
+
+// the icon a vault was given, kept in the vault beside its name so it travels with it
+fn vault_icon(root: &Path) -> Option<String> {
+    paths::read_json(&root.join(".morrow").join("vault.json")).and_then(|raw| icon_in(&raw))
+}
+
+// vault.json with one setting given or taken away, keeping every key morrow does not know
+fn with_setting(mut raw: Value, key: &str, value: Option<String>) -> Value {
+    if let Some(fields) = raw.as_object_mut() {
+        match value {
+            Some(value) => {
+                fields.insert(key.to_string(), json!(value));
+            }
+            None => {
+                fields.remove(key);
+            }
+        }
+    }
+    raw
+}
+
 pub fn state() -> Value {
     let list = read_list();
     let recent: Vec<Value> = list
         .recent
         .iter()
         .map(|(path, _)| {
-            json!({ "path": path, "name": display_name(Path::new(path)), "exists": is_dir(Path::new(path)) })
+            let root = Path::new(path);
+            json!({ "path": path, "name": display_name(root), "icon": vault_icon(root), "exists": is_dir(root) })
         })
         .collect();
     let current = list.current.filter(|path| is_dir(Path::new(path)));
@@ -173,10 +297,6 @@ pub fn forget(dir: &str) -> Result<()> {
     write_list(&list)
 }
 
-pub fn create_default() -> Result<String> {
-    create_default_in(&paths::documents_dir())
-}
-
 // a new vault named Morrow, or Morrow 2 and so on when that is taken, in the given folder
 pub fn create_default_in(documents: &Path) -> Result<String> {
     let mut candidate = documents.join("Morrow");
@@ -187,6 +307,23 @@ pub fn create_default_in(documents: &Path) -> Result<String> {
     }
     fs::create_dir_all(&candidate).map_err(err)?;
     Ok(candidate.to_string_lossy().into_owned())
+}
+
+// the folder of a new vault with the name it was given. one that is already there is only used while it is
+// empty, so a vault is never made out of someone's files unasked
+pub fn create(name: &str, parent: &Path) -> Result<String> {
+    let cleaned = paths::safe_file_name(name, "");
+    let name = cleaned.trim_matches(|c| c == '.' || c == ' ');
+    if name.is_empty() || !parent.is_absolute() {
+        return Err("That name can't be used for a folder.".into());
+    }
+    let folder = parent.join(name);
+    let empty = || fs::read_dir(&folder).is_ok_and(|mut entries| entries.next().is_none());
+    if exists(&folder) && !empty() {
+        return Err("exists".into());
+    }
+    fs::create_dir_all(&folder).map_err(err)?;
+    Ok(folder.to_string_lossy().into_owned())
 }
 
 pub fn chooser_start(start: Option<String>) -> PathBuf {
@@ -278,6 +415,9 @@ pub fn close() {
 // a vault relative path to an absolute one, refusing anything that would leave the vault
 pub fn resolve(relative: &str) -> Result<PathBuf> {
     let (root, _) = roots()?;
+    if is_own(relative) {
+        return resolve_in(&own_root(&root), relative);
+    }
     resolve_in(&root, relative)
 }
 
@@ -302,7 +442,12 @@ fn resolve_in(root: &Path, relative: &str) -> Result<PathBuf> {
 
 // writes must not follow a link out of the vault
 fn check_real(absolute: &Path) -> Result<()> {
-    let (_, real_root) = roots()?;
+    let (root, mut real_root) = roots()?;
+    let own = own_root(&root);
+    if own != root && absolute.starts_with(&own) {
+        fs::create_dir_all(&own).map_err(err)?;
+        real_root = dunce::canonicalize(&own).map_err(err)?;
+    }
     let mut dir = absolute.parent().map(Path::to_path_buf).unwrap_or_default();
     while !exists(&dir) {
         match dir.parent() {
@@ -357,6 +502,10 @@ pub fn scan() -> Result<Value> {
     let mut others: Vec<String> = Vec::new();
     let mut count = 0usize;
     let mut stack = vec![(root.clone(), 0usize)];
+    if let Some(name) = single_name() {
+        stack.clear();
+        pages.push((root.join(&name), name));
+    }
     while let Some((dir, depth)) = stack.pop() {
         if depth > MAX_DEPTH || count > MAX_FILES {
             continue;
@@ -422,7 +571,8 @@ pub fn scan() -> Result<Value> {
             Err(relative) => others.push(relative),
         }
     }
-    let json_at = |relative: &str| paths::read_json(&root.join(relative)).unwrap_or(Value::Null);
+    let own = own_root(&root);
+    let json_at = |relative: &str| paths::read_json(&own.join(relative)).unwrap_or(Value::Null);
     Ok(json!({
         "files": files,
         "folders": folders,
@@ -450,15 +600,32 @@ fn random_hex(len: usize) -> String {
 
 // writes beside the target first, so a crash never leaves half a file
 fn write_atomic(absolute: &Path, data: &[u8]) -> Result<()> {
+    fill_atomic(absolute, |file| {
+        file.write_all(data).map_err(err)?;
+        Ok(true)
+    })
+    .map(|_| ())
+}
+
+// the same with whatever writes the file, which can say there is nothing to write after all
+fn fill_atomic(absolute: &Path, fill: impl FnOnce(&mut fs::File) -> Result<bool>) -> Result<bool> {
     check_real(absolute)?;
     let parent = absolute.parent().ok_or("Invalid path.")?;
     fs::create_dir_all(parent).map_err(err)?;
     let temp = parent.join(format!("{TEMP_MARK}{}", random_hex(12)));
-    fs::write(&temp, data).map_err(err)?;
-    fs::rename(&temp, absolute).map_err(|error| {
+    let filled = fs::File::create(&temp)
+        .map_err(err)
+        .and_then(|mut file| fill(&mut file))
+        .and_then(|filled| {
+            if filled {
+                fs::rename(&temp, absolute).map_err(err)?;
+            }
+            Ok(filled)
+        });
+    if !matches!(filled, Ok(true)) {
         let _ = fs::remove_file(&temp);
-        err(error)
-    })
+    }
+    filled
 }
 
 fn some<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
@@ -486,6 +653,9 @@ pub enum VaultOp {
     Remove {
         path: String,
     },
+    Mkdir {
+        path: String,
+    },
     Rmdir {
         path: String,
     },
@@ -499,6 +669,16 @@ fn failed(code: &str, message: impl Into<String>) -> Value {
 }
 
 fn apply_one(op: VaultOp) -> Result<Value> {
+    if !single_allows(&op) {
+        // the folder a page's subpages would be in is nothing of a file opened by itself, it stays as it is
+        if matches!(
+            op,
+            VaultOp::Rename { optional: true, .. } | VaultOp::Rmdir { .. }
+        ) {
+            return Ok(json!({ "ok": true }));
+        }
+        return Ok(failed("error", "Only this file is open."));
+    }
     match op {
         VaultOp::Write { path, text, expect } => {
             let absolute = resolve(&path)?;
@@ -529,9 +709,7 @@ fn apply_one(op: VaultOp) -> Result<Value> {
                     failed("error", format!("{from_rel} is missing."))
                 });
             }
-            let case_only =
-                from.to_string_lossy().to_lowercase() == to.to_string_lossy().to_lowercase();
-            if !case_only && exists(&to) {
+            if exists(&to) && !same_file(&from, &to) {
                 return Ok(failed("exists", format!("{to_rel} already exists.")));
             }
             check_real(&from)?;
@@ -540,6 +718,11 @@ fn apply_one(op: VaultOp) -> Result<Value> {
                 fs::create_dir_all(parent).map_err(err)?;
             }
             fs::rename(&from, &to).map_err(err)?;
+            if let Ok(mut single) = SINGLE.lock() {
+                if let Some(single) = single.as_mut().filter(|single| single.name == from_rel) {
+                    single.name = to_rel;
+                }
+            }
         }
         VaultOp::Remove { path } => {
             let absolute = resolve(&path)?;
@@ -555,11 +738,10 @@ fn apply_one(op: VaultOp) -> Result<Value> {
             if !trashed {
                 // without a system trash the file is kept in the vault's own deleted folder instead
                 let (root, _) = roots()?;
-                let keep = root.join(".morrow").join("deleted").join(format!(
-                    "{}-{}",
-                    paths::now_ms(),
-                    base_name(&absolute)
-                ));
+                let keep = own_root(&root)
+                    .join(".morrow")
+                    .join("deleted")
+                    .join(format!("{}-{}", paths::now_ms(), base_name(&absolute)));
                 fs::create_dir_all(keep.parent().unwrap_or(&root)).map_err(err)?;
                 fs::rename(&absolute, &keep).map_err(err)?;
             }
@@ -577,13 +759,36 @@ fn apply_one(op: VaultOp) -> Result<Value> {
                 _ => {}
             }
         }
+        VaultOp::Mkdir { path } => {
+            fs::create_dir_all(resolve(&path)?).map_err(err)?;
+        }
         VaultOp::Rmdir { path } => {
-            // folders that still hold something stay
-            let _ = fs::remove_dir(resolve(&path)?);
+            // folders that still hold something stay. what finder and explorer leave behind in a folder
+            // they have shown doesn't count, a mac otherwise never empties one
+            let absolute = resolve(&path)?;
+            if let Ok(items) = fs::read_dir(&absolute) {
+                let names: Vec<String> = items
+                    .flatten()
+                    .map(|item| item.file_name().to_string_lossy().to_string())
+                    .collect();
+                if !names.is_empty()
+                    && names
+                        .iter()
+                        .all(|name| SYSTEM_JUNK.contains(&name.as_str()))
+                {
+                    for name in &names {
+                        let _ = fs::remove_file(absolute.join(name));
+                    }
+                }
+            }
+            let _ = fs::remove_dir(&absolute);
         }
     }
     Ok(json!({ "ok": true }))
 }
+
+// files the system keeps in folders it has shown, never anyone's notes
+const SYSTEM_JUNK: [&str; 3] = [".DS_Store", "Thumbs.db", "desktop.ini"];
 
 pub fn apply(ops: Value) -> Vec<Value> {
     let Value::Array(ops) = ops else {
@@ -618,11 +823,30 @@ pub fn read_bytes(relative: &str) -> Option<Vec<u8>> {
 }
 
 pub fn create_file(relative: &str, data: &[u8]) -> Result<()> {
+    write_atomic(&new_file(relative)?, data)
+}
+
+// a new file written by what is given, false when that had nothing to write and there is no file
+pub fn create_with(
+    relative: &str,
+    fill: impl FnOnce(&mut fs::File) -> Result<bool>,
+) -> Result<bool> {
+    fill_atomic(&new_file(relative)?, fill)
+}
+
+// a file made a moment ago for something that did not go through, which has no place in the trash
+pub fn discard(relative: &str) -> Result<()> {
+    let absolute = resolve(relative)?;
+    check_real(&absolute)?;
+    fs::remove_file(absolute).map_err(err)
+}
+
+fn new_file(relative: &str) -> Result<PathBuf> {
     let absolute = resolve(relative)?;
     if exists(&absolute) {
         return Err("A file with that name already exists.".into());
     }
-    write_atomic(&absolute, data)
+    Ok(absolute)
 }
 
 // a file the person changed in morrow, such as a pdf they highlighted, written over the one that is there.
@@ -640,7 +864,12 @@ pub fn path_exists(relative: &str) -> Result<bool> {
 }
 
 pub fn list(relative: &str) -> Result<Vec<Value>> {
-    let (root, _) = roots()?;
+    let (mut root, _) = roots()?;
+    if is_own(relative) {
+        root = own_root(&root);
+    } else if single_name().is_some() {
+        return Ok(Vec::new());
+    }
     let dir = resolve_in(&root, relative)?;
     let mut result = Vec::new();
     let mut stack = vec![(dir, 0usize)];
@@ -676,22 +905,175 @@ pub fn list(relative: &str) -> Result<Vec<Value>> {
 
 // ---- for sync between computers
 
+// files in the vault that sync leaves alone, written in its .morrowignore the way a .gitignore is: a pattern
+// a line, *.blend, renders/, /exports/*.mp4, a ! before one to take a file back, # for a note
+pub const IGNORE_FILE: &str = ".morrowignore";
+
+#[derive(Debug, Clone)]
+pub struct IgnoreRule {
+    pattern: String,
+    negate: bool,
+    dir_only: bool,
+    // with a slash before its end it is matched from the vault's top, without one against any name
+    anchored: bool,
+}
+
+pub fn parse_ignore(text: &str) -> Vec<IgnoreRule> {
+    text.lines()
+        .filter_map(|line| {
+            let line = line.trim_end_matches('\r').trim();
+            if line.is_empty() || line.starts_with('#') {
+                return None;
+            }
+            let (negate, line) = match line.strip_prefix('!') {
+                Some(rest) => (true, rest),
+                None => (false, line),
+            };
+            let dir_only = line.ends_with('/');
+            let line = line.trim_end_matches('/');
+            let anchored = line.contains('/');
+            let pattern = line.trim_start_matches('/').to_string();
+            (!pattern.is_empty()).then_some(IgnoreRule {
+                pattern,
+                negate,
+                dir_only,
+                anchored,
+            })
+        })
+        .collect()
+}
+
+// * and ? stay within a name, ** crosses folders
+fn glob(pattern: &[u8], text: &[u8]) -> bool {
+    match pattern.first() {
+        None => text.is_empty(),
+        Some(b'*') if pattern.get(1) == Some(&b'*') => {
+            let rest = pattern[2..].strip_prefix(b"/").unwrap_or(&pattern[2..]);
+            // at the end it takes everything left
+            if rest.is_empty() {
+                return true;
+            }
+            (0..=text.len()).any(|at| (at == 0 || text[at - 1] == b'/') && glob(rest, &text[at..]))
+                || glob(rest, text)
+        }
+        Some(b'*') => (0..=text.len())
+            .take_while(|at| *at == 0 || text[at - 1] != b'/')
+            .any(|at| glob(&pattern[1..], &text[at..])),
+        Some(b'?') => text.first().is_some_and(|c| *c != b'/') && glob(&pattern[1..], &text[1..]),
+        Some(c) => {
+            text.first().is_some_and(|t| t.eq_ignore_ascii_case(c))
+                && glob(&pattern[1..], &text[1..])
+        }
+    }
+}
+
+fn rule_matches(rule: &IgnoreRule, path: &str, is_dir: bool) -> bool {
+    if rule.dir_only && !is_dir {
+        return false;
+    }
+    let subject = if rule.anchored {
+        path
+    } else {
+        path.rsplit('/').next().unwrap_or(path)
+    };
+    glob(rule.pattern.as_bytes(), subject.as_bytes())
+}
+
+// a path is left out when the last rule that names it says so, or a folder it is in is left out
+pub fn ignored_by(rules: &[IgnoreRule], path: &str, is_dir: bool) -> bool {
+    if rules.is_empty() {
+        return false;
+    }
+    let parts: Vec<&str> = path.split('/').collect();
+    for end in 1..=parts.len() {
+        let prefix = parts[..end].join("/");
+        let dir = end < parts.len() || is_dir;
+        let mut out = false;
+        for rule in rules {
+            if rule_matches(rule, &prefix, dir) {
+                out = !rule.negate;
+            }
+        }
+        if out {
+            return true;
+        }
+    }
+    false
+}
+
+// the vault's rules, read again only when its .morrowignore changes
+fn ignore_rules() -> std::sync::Arc<Vec<IgnoreRule>> {
+    type Cached = Option<(
+        PathBuf,
+        Option<std::time::SystemTime>,
+        std::sync::Arc<Vec<IgnoreRule>>,
+    )>;
+    static CACHE: Mutex<Cached> = Mutex::new(None);
+    let Ok((root, _)) = roots() else {
+        return std::sync::Arc::new(Vec::new());
+    };
+    let file = root.join(IGNORE_FILE);
+    let modified = fs::metadata(&file).and_then(|info| info.modified()).ok();
+    let mut cache = CACHE.lock().unwrap_or_else(|poison| poison.into_inner());
+    if let Some((at, when, rules)) = cache.as_ref() {
+        if *at == root && *when == modified {
+            return rules.clone();
+        }
+    }
+    let rules = std::sync::Arc::new(parse_ignore(&fs::read_to_string(&file).unwrap_or_default()));
+    *cache = Some((root, modified, rules.clone()));
+    rules
+}
+
+pub fn ignore_text() -> String {
+    roots()
+        .ok()
+        .and_then(|(root, _)| fs::read_to_string(root.join(IGNORE_FILE)).ok())
+        .unwrap_or_default()
+}
+
+pub fn sync_ignored(relative: &str, is_dir: bool) -> bool {
+    ignored_by(&ignore_rules(), relative, is_dir)
+}
+
+// the paths left out by this vault's rules or by the ones another computer sent with its list of files
+pub fn sync_ignored_paths(other: &str, paths: Vec<String>) -> Vec<String> {
+    let mine = ignore_rules();
+    let theirs = parse_ignore(other);
+    paths
+        .into_iter()
+        .filter(|path| {
+            path != IGNORE_FILE
+                && (ignored_by(&mine, path, false) || ignored_by(&theirs, path, false))
+        })
+        .collect()
+}
+
 // files every computer shares: pages, attachments, the trash and the shared part of morrow's bookkeeping
 pub fn is_synced_path(relative: &str) -> bool {
     if relative.is_empty() || relative.contains(TEMP_MARK) || relative.contains(".morrow-move-") {
         return false;
     }
+    // the vault's own list of what not to sync goes to the other computers, so they agree on it
+    if relative == IGNORE_FILE {
+        return true;
+    }
+    if sync_ignored(relative, false) {
+        return false;
+    }
     // what the vault keeps about itself goes to the other computers too: page order, flashcard progress,
-    // the types picked for properties, tag colours, the sidebar's own sections and the calendars shown with
-    // the tasks
+    // the types picked for properties, tag colours, the sidebar's own sections, the calendars shown with
+    // the tasks and the reminders set for their events
     if matches!(
         relative,
         ".morrow/workspace.json"
             | ".morrow/review.json"
+            | ".morrow/crops.json"
             | ".morrow/property-types.json"
             | ".morrow/tag-colors.json"
             | ".morrow/sidebar-sections.json"
             | ".morrow/calendars.json"
+            | ".morrow/calendar-reminders.json"
     ) || relative.starts_with(".morrow/emoji/")
     {
         return true;
@@ -741,7 +1123,9 @@ pub fn manifest() -> Result<serde_json::Map<String, Value>> {
                 continue;
             }
             if kind.is_dir() {
-                if is_synced_path(&relative) || relative == ".morrow" {
+                if (is_synced_path(&relative) && !sync_ignored(&relative, true))
+                    || relative == ".morrow"
+                {
                     stack.push((absolute, depth + 1));
                 }
             } else if kind.is_file() && is_synced_path(&relative) {
@@ -801,7 +1185,7 @@ fn valid_id(id: &str) -> bool {
 // each vault has an id, so two computers only sync folders that are copies of the same vault
 pub fn identity() -> Result<Value> {
     let (root, _) = roots()?;
-    let file = root.join(".morrow").join("vault.json");
+    let file = own_root(&root).join(".morrow").join("vault.json");
     let name = display_name(&root);
     if let Some(id) = paths::read_json(&file).and_then(|raw| raw["id"].as_str().map(String::from)) {
         if valid_id(&id) {
@@ -820,23 +1204,38 @@ pub fn identity() -> Result<Value> {
 // names the open vault, an empty name or the folder's own name goes back to the folder's name
 pub fn rename(name: &str) -> Result<Value> {
     let (root, _) = roots()?;
-    // the id is made first, so the file the name is kept in always has one
+    let name: String = name.trim().chars().take(MAX_NAME).collect();
+    let keep = !name.is_empty() && name != base_name(&root);
+    save_setting(&root, "name", keep.then_some(name))?;
+    Ok(json!({ "name": display_name(&root) }))
+}
+
+// gives the open vault an icon, none goes back to morrow's own
+pub fn set_icon(icon: Option<&str>) -> Result<Value> {
+    let (root, _) = roots()?;
+    let icon = match icon.map(str::trim).filter(|icon| !icon.is_empty()) {
+        Some(icon) => Some(clean_icon(icon).ok_or("That icon can't be used for a vault.")?),
+        None => None,
+    };
+    save_setting(&root, "icon", icon)?;
+    Ok(json!({ "icon": vault_icon(&root) }))
+}
+
+// changes one setting of the open vault in its vault.json, in place
+fn save_setting(root: &Path, key: &str, value: Option<String>) -> Result<()> {
+    // the id is made first, so the file the setting is kept in always has one
     identity()?;
-    let file = root.join(".morrow").join("vault.json");
-    let mut raw = paths::read_json(&file)
+    let file = own_root(root).join(".morrow").join("vault.json");
+    let raw = paths::read_json(&file)
         .filter(Value::is_object)
         .ok_or("The vault's settings could not be read.")?;
-    let name: String = name.trim().chars().take(MAX_NAME).collect();
-    if name.is_empty() || name == base_name(&root) {
-        if let Some(fields) = raw.as_object_mut() {
-            fields.remove("name");
-        }
-    } else {
-        raw["name"] = json!(name);
+    let next = with_setting(raw.clone(), key, value);
+    // a setting given again as it was leaves the file untouched, as the user or another app last wrote it
+    if next == raw {
+        return Ok(());
     }
-    let body = format!("{}\n", serde_json::to_string_pretty(&raw).map_err(err)?);
-    write_atomic(&file, body.as_bytes())?;
-    Ok(json!({ "name": display_name(&root) }))
+    let body = format!("{}\n", serde_json::to_string_pretty(&next).map_err(err)?);
+    write_atomic(&file, body.as_bytes())
 }
 
 // prepares an empty folder to become a copy of a vault on another computer
@@ -1027,7 +1426,12 @@ fn start_watching(
         }
     })
     .ok()?;
-    watcher.watch(root, RecursiveMode::Recursive).ok()?;
+    // around a file opened by itself there may be a great many others, such as in the downloads
+    let mode = match single_name() {
+        Some(_) => RecursiveMode::NonRecursive,
+        None => RecursiveMode::Recursive,
+    };
+    watcher.watch(root, mode).ok()?;
     let root = root.to_path_buf();
     std::thread::spawn(move || loop {
         // the channel closes when the watcher is dropped, which ends this thread
@@ -1040,6 +1444,9 @@ fn start_watching(
         for absolute in pending {
             let relative = to_relative(&root, &absolute);
             if relative.is_empty() || relative.contains(TEMP_MARK) || is_hidden(&relative) {
+                continue;
+            }
+            if single_name().is_some_and(|name| name != relative) {
                 continue;
             }
             describe(&root, &absolute, &relative, &mut changes, 0);
@@ -1125,17 +1532,138 @@ mod tests {
     }
 
     #[test]
+    fn a_file_opened_by_itself_leaves_the_rest_alone() {
+        *SINGLE.lock().unwrap() = Some(Single {
+            name: "Read me.md".into(),
+            aside: PathBuf::from("/aside"),
+        });
+        let write = |path: &str| VaultOp::Write {
+            path: path.into(),
+            text: String::new(),
+            expect: None,
+        };
+        let rename = |from: &str, to: &str| VaultOp::Rename {
+            from: from.into(),
+            to: to.into(),
+            optional: false,
+        };
+        let allowed = [
+            single_allows(&write("Read me.md")),
+            single_allows(&write(".morrow/workspace.json")),
+            single_allows(&rename("Read me.md", "Read this.md")),
+        ];
+        let refused = [
+            single_allows(&write("Other.md")),
+            single_allows(&rename("Read me.md", "sub/Read me.md")),
+            single_allows(&rename("Other.md", "Read me.md")),
+            single_allows(&VaultOp::Remove {
+                path: "Other.md".into(),
+            }),
+            single_allows(&VaultOp::Rmdir { path: "sub".into() }),
+        ];
+        let own = own_root(Path::new("/downloads"));
+        *SINGLE.lock().unwrap() = None;
+        assert_eq!(allowed, [true; 3]);
+        assert_eq!(refused, [false; 5]);
+        assert_eq!(own, PathBuf::from("/aside"));
+        assert!(single_allows(&write("Other.md")));
+        assert_eq!(own_root(Path::new("/vault")), PathBuf::from("/vault"));
+    }
+
+    #[test]
+    fn knows_one_file_by_two_spellings() {
+        let place = std::env::temp_dir().join(format!("morrow-spelling-{}", std::process::id()));
+        fs::create_dir_all(&place).unwrap();
+        // the letter é, and an e with an accent after it
+        for (one, other) in [("Note.md", "note.md"), ("Caf\u{e9}.md", "Cafe\u{301}.md")] {
+            fs::write(place.join(one), "mine").unwrap();
+            let taken = exists(&place.join(other));
+            assert_eq!(same_file(&place.join(one), &place.join(other)), taken);
+            if !taken {
+                fs::write(place.join(other), "another").unwrap();
+                assert!(!same_file(&place.join(one), &place.join(other)));
+            }
+        }
+        assert!(!same_file(&place.join("Note.md"), &place.join("Gone.md")));
+        fs::remove_dir_all(&place).unwrap();
+    }
+
+    #[test]
+    fn makes_a_vault_with_the_name_it_is_given() {
+        let place = std::env::temp_dir().join(format!("morrow-new-vault-{}", std::process::id()));
+        let made = |name: &str| create(name, &place).map(PathBuf::from);
+        assert_eq!(made("Work").unwrap(), place.join("Work"));
+        // an empty folder of that name is as good as a new one, one with files in it is left alone
+        assert_eq!(made("Work").unwrap(), place.join("Work"));
+        fs::write(place.join("Work").join("a.md"), "mine").unwrap();
+        assert_eq!(made("Work").unwrap_err(), "exists");
+        fs::write(place.join("Notes"), "a file").unwrap();
+        assert_eq!(made("Notes").unwrap_err(), "exists");
+        // a name never reaches out of the folder it goes in
+        assert_eq!(made("../Up/and:over ").unwrap(), place.join("Up and over"));
+        assert!(made("..").is_err());
+        assert!(made(" / ").is_err());
+        assert!(create("Work", Path::new("somewhere")).is_err());
+        fs::remove_dir_all(&place).unwrap();
+    }
+
+    #[test]
+    fn leaves_out_what_morrowignore_names() {
+        let rules = parse_ignore(
+            "# heavy files\n*.blend\nrenders/\n/exports/*.mp4\n**/cache/**\n!keep.blend\n",
+        );
+        let out = |path: &str| ignored_by(&rules, path, false);
+        assert!(out("scene.blend"));
+        assert!(out("Projects/Car/scene.BLEND"));
+        assert!(!out("Projects/keep.blend"));
+        assert!(out("Projects/renders/frame1.png"));
+        assert!(!out("renders.md"));
+        assert!(out("exports/film.mp4"));
+        assert!(!out("Projects/exports/film.mp4"));
+        assert!(out("x/cache/y/z.bin"));
+        assert!(!out("Notes/Idea.md"));
+    }
+
+    #[test]
     fn hidden_and_synced_paths() {
         assert!(is_hidden(".morrow/history/x.json"));
         assert!(!is_hidden(".trash/Old.md"));
         assert!(is_hidden("a/.trash/x"));
         assert!(is_synced_path(".morrow/workspace.json"));
+        assert!(is_synced_path(".morrow/crops.json"));
         assert!(!is_synced_path(".morrow/recent.json"));
         assert!(is_synced_path(".morrow/tag-colors.json"));
         assert!(is_synced_path(".morrow/sidebar-sections.json"));
         assert!(is_synced_path(".morrow/calendars.json"));
+        assert!(is_synced_path(".morrow/calendar-reminders.json"));
         assert!(is_synced_path(".morrow/emoji/party_cat.png"));
         assert!(is_synced_path("Notes/Page.md"));
+    }
+
+    #[test]
+    fn a_vault_icon_keeps_the_rest_of_vault_json() {
+        let raw = json!({ "version": 1, "id": "abcdefgh-1234", "name": "Work", "theirs": { "a": [1, 2] } });
+        let given = with_setting(raw.clone(), "icon", clean_icon(" \u{1f33f} "));
+        assert_eq!(icon_in(&given).as_deref(), Some("\u{1f33f}"));
+        assert_eq!(given["name"], "Work");
+        assert_eq!(given["theirs"], json!({ "a": [1, 2] }));
+        assert_eq!(given["id"], "abcdefgh-1234");
+        // the same icon again changes nothing, so the file is not written
+        assert_eq!(with_setting(given.clone(), "icon", icon_in(&given)), given);
+        let removed = with_setting(given, "icon", None);
+        assert_eq!(removed, raw);
+        assert_eq!(with_setting(removed.clone(), "icon", None), removed);
+        assert_eq!(icon_in(&removed), None);
+        assert_eq!(
+            clean_icon("icon:folder:fill:blue").as_deref(),
+            Some("icon:folder:fill:blue")
+        );
+        // a picture kept in one vault, an empty icon, a long one and one written by hand over lines are left out
+        assert_eq!(clean_icon("emoji:party_cat"), None);
+        assert_eq!(clean_icon("   "), None);
+        assert_eq!(clean_icon(&"x".repeat(MAX_ICON + 1)), None);
+        assert_eq!(clean_icon("a\nb"), None);
+        assert_eq!(icon_in(&json!({ "icon": 3 })), None);
     }
 
     #[test]

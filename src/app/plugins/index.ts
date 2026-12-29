@@ -14,6 +14,7 @@ import { activeRoute, openPage } from '../router';
 import { toast } from '../ui';
 import { getSession, getState, run } from '../workspace';
 import { addPluginAction, addPluginBlock } from './registry';
+import type { PluginBlock } from './registry';
 
 export const PLUGINS_FOLDER = '.morrow/plugins';
 const SETTINGS_FILE = '.morrow/plugins.json';
@@ -111,12 +112,99 @@ export async function listPlugins(): Promise<PluginInfo[]> {
   return plugins;
 }
 
+// a file in a plugin's own folder, from a name such as data/words.txt. null for one that would reach out of it
+export function pluginFilePath(id: string, name: string): string | null {
+  if (typeof name !== 'string') return null;
+  const parts = name.replace(/\\/g, '/').split('/');
+  if (
+    !name ||
+    name.startsWith('/') ||
+    /^[a-z]:/i.test(name) ||
+    parts.some((part) => !part || part === '.' || part === '..')
+  )
+    return null;
+  return `${PLUGINS_FOLDER}/${id}/${parts.join('/')}`;
+}
+
+const MIME: Record<string, string> = {
+  png: 'image/png',
+  jpg: 'image/jpeg',
+  jpeg: 'image/jpeg',
+  gif: 'image/gif',
+  webp: 'image/webp',
+  svg: 'image/svg+xml',
+  json: 'application/json',
+  css: 'text/css',
+  js: 'text/javascript',
+  txt: 'text/plain',
+  html: 'text/html',
+  wasm: 'application/wasm',
+};
+
+export interface SlashItem {
+  id: string;
+  title: string;
+  description?: string;
+  keywords?: string;
+  markdown?: string;
+  run?: () => void;
+}
+
+// a plugin's item in the / menu: it takes the place of the typed slash with its markdown, or calls its run
+export function slashBlock(pluginId: string, item: SlashItem): PluginBlock {
+  return {
+    id: `plugin:${pluginId}:${item.id}`,
+    title: String(item.title ?? item.id),
+    ...(item.description ? { description: String(item.description) } : {}),
+    icon: Puzzle,
+    keywords: `${item.keywords ?? ''} plugin ${pluginId}`,
+    run: (editor, range) => {
+      if (typeof item.markdown !== 'string') {
+        editor.chain().focus().deleteRange(range).run();
+        item.run?.();
+        return;
+      }
+      const blocks = markdownToDoc(item.markdown).content ?? [];
+      // a single line joins the line the slash was typed in, more than one become blocks of their own
+      const only = blocks.length === 1 && blocks[0]?.type === 'paragraph' ? blocks[0] : null;
+      const content = only ? (only.content ?? []) : blocks;
+      // placed where the slash was rather than at the cursor, in one step so one undo takes it back. empty
+      // markdown only takes the slash away, tiptap refuses to insert nothing
+      const step = editor.chain().focus().deleteRange(range);
+      (content.length > 0 ? step.insertContentAt(range.from, content) : step).run();
+    },
+  };
+}
+
 // what a plugin is given to work with. everything it adds is taken away again when it is turned off
-function pluginApi(id: string, state: Running) {
+export function pluginApi(id: string, state: Running) {
   const keep = (cleanup: () => void) => {
     state.cleanups.push(cleanup);
     return cleanup;
   };
+  const fileOf = (name: string) => {
+    const path = pluginFilePath(id, name);
+    if (!path) throw new Error(`"${String(name)}" is not a file in the plugin's folder.`);
+    return path;
+  };
+  // the plugin's id, still read as one, with its folder's files. a plugin runs from a blob, where relative
+  // imports and fetches have nothing to reach
+  const self = Object.freeze(
+    Object.assign(new String(id), {
+      id,
+      read: async (name: string) => (await vault()?.readText(fileOf(name))) ?? null,
+      readBytes: async (name: string) => (await vault()?.readBytes(fileOf(name))) ?? null,
+      // a URL for a file, for a picture, a font or a module to import, good until the plugin is turned off
+      url: async (name: string) => {
+        const bytes = await vault()?.readBytes(fileOf(name));
+        if (!bytes) return null;
+        const type = MIME[name.split('.').pop()?.toLowerCase() ?? ''] ?? 'application/octet-stream';
+        const url = URL.createObjectURL(new Blob([bytes as BlobPart], { type }));
+        keep(() => URL.revokeObjectURL(url));
+        return url;
+      },
+    }),
+  );
   const pageInfo = (pageId: PageId) => {
     const page = getState().pages[pageId];
     if (!page) return null;
@@ -132,7 +220,7 @@ function pluginApi(id: string, state: Running) {
   };
   return Object.freeze({
     version: desktop?.version ?? '',
-    plugin: id,
+    plugin: self,
     commands: {
       add(command: { id: string; name: string; shortcut?: string; run: () => void }) {
         if (typeof command?.id !== 'string' || typeof command.run !== 'function')
@@ -151,34 +239,9 @@ function pluginApi(id: string, state: Running) {
       },
     },
     slash: {
-      add(item: {
-        id: string;
-        title: string;
-        description?: string;
-        keywords?: string;
-        markdown?: string;
-        run?: () => void;
-      }) {
+      add(item: SlashItem) {
         if (typeof item?.id !== 'string') throw new Error('A slash item needs an id.');
-        return keep(
-          addPluginBlock(id, {
-            id: `plugin:${id}:${item.id}`,
-            title: String(item.title ?? item.id),
-            ...(item.description ? { description: String(item.description) } : {}),
-            icon: Puzzle,
-            keywords: `${item.keywords ?? ''} plugin ${id}`,
-            run: (editor, range) => {
-              editor.chain().focus().deleteRange(range).run();
-              if (typeof item.markdown === 'string')
-                editor
-                  .chain()
-                  .focus()
-                  .insertContent(markdownToDoc(item.markdown).content ?? [])
-                  .run();
-              else item.run?.();
-            },
-          }),
-        );
+        return keep(addPluginBlock(id, slashBlock(id, item)));
       },
     },
     pages: {
@@ -226,8 +289,8 @@ function pluginApi(id: string, state: Running) {
       selectedText() {
         const editor = focusedEditor();
         if (!editor || editor.isDestroyed) return '';
-        const { from, to } = editor.state.selection;
-        return editor.state.doc.textBetween(from, to, '\n');
+        const { doc, selection } = editor.state;
+        return selection.ranges.map(({ $from, $to }) => doc.textBetween($from.pos, $to.pos, '\n')).join('\n');
       },
     },
     onChange(listener: () => void) {
@@ -261,6 +324,17 @@ async function load(id: string): Promise<void> {
   }
   const state: Running = { cleanups: [] };
   running.set(id, state);
+  // a styles.css beside main.js is put on the window while the plugin runs
+  const css = await vault()
+    ?.readText(`${PLUGINS_FOLDER}/${id}/styles.css`)
+    .catch(() => null);
+  if (css) {
+    const style = document.createElement('style');
+    style.dataset.plugin = id;
+    style.textContent = css;
+    document.head.appendChild(style);
+    state.cleanups.push(() => style.remove());
+  }
   const url = URL.createObjectURL(
     new Blob([`${code}\n//# sourceURL=morrow-plugin-${id}.js`], { type: 'text/javascript' }),
   );
@@ -330,6 +404,9 @@ Each plugin is a folder here, named after its id, holding two files:
 
 - manifest.json: {"id": "word-count", "name": "Word count", "version": "1.0.0", "description": "...", "author": "..."}
 - main.js: a JavaScript module whose default export is a function Morrow calls with its API
+
+A styles.css beside them is added to the window while the plugin is on, and any other file in the folder
+can be read with morrow.plugin.read('name.txt').
 
 \`\`\`js
 export default function (morrow) {

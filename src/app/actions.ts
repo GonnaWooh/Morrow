@@ -2,6 +2,7 @@ import type { LucideIcon } from 'lucide-react';
 import {
   Archive,
   ArrowLeft,
+  Bell,
   ArrowRight,
   ArrowRightLeft,
   Bot,
@@ -20,12 +21,14 @@ import {
   FileUp,
   FolderArchive,
   FolderOpen,
+  Fullscreen,
   Globe,
   GraduationCap,
   Hash,
   History,
   Home,
   LayoutDashboard,
+  Waypoints,
   LayoutTemplate,
   BookOpen,
   Maximize2,
@@ -55,7 +58,6 @@ import {
   exportBackup,
   exportPageMarkdown,
   exportPagePdf,
-  importMarkdown,
   openToday,
   publishSite,
   restoreBackup,
@@ -83,6 +85,7 @@ import { activeRoute, navigate } from './router';
 import { pluginActions } from './plugins/registry';
 import { getUi, openDialog, setUi, toast } from './ui';
 import { t } from './i18n';
+import { importMarkdown } from './importFiles';
 import { getState } from './workspace';
 import {
   createAcpSession,
@@ -110,6 +113,8 @@ export interface Action {
 export const ACTION_SHORTCUTS = {
   back: isMac ? 'Mod+[' : 'Alt+ArrowLeft',
   forward: isMac ? 'Mod+]' : 'Alt+ArrowRight',
+  // a mac has its own full screen keys in the menu bar, and a browser keeps f11 for itself
+  fullscreen: desktop?.toggleFullscreen && !isMac ? 'F11' : undefined,
 };
 
 const hasSplit = () => {
@@ -245,8 +250,24 @@ export const ACTIONS: Action[] = [
     label: 'New canvas',
     group: 'General',
     icon: LayoutDashboard,
-    keywords: 'whiteboard board diagram mind map',
+    keywords: 'whiteboard board diagram',
     run: () => createPage({ kind: 'canvas' }),
+  },
+  {
+    id: 'page.newMindMap',
+    label: 'New mind map',
+    group: 'General',
+    icon: Waypoints,
+    keywords: 'mind map tree brainstorm topics branches',
+    run: () => createPage({ kind: 'mindmap' }),
+  },
+  {
+    id: 'page.newHandwriting',
+    label: 'New handwriting',
+    group: 'General',
+    icon: PenLine,
+    keywords: 'pen stylus ink sketch draw notebook paper',
+    run: () => createPage({ kind: 'handwriting' }),
   },
   {
     id: 'page.fromTemplate',
@@ -533,6 +554,14 @@ export const ACTIONS: Action[] = [
     run: () => navigate({ name: 'archive' }),
   },
   {
+    id: 'go.notifications',
+    label: 'Go to notifications',
+    group: 'General',
+    icon: Bell,
+    keywords: 'reminders alerts unread missed inbox',
+    run: () => navigate({ name: 'notifications' }),
+  },
+  {
     id: 'page.find',
     label: 'Find and replace in page',
     group: 'Page',
@@ -673,6 +702,16 @@ export const ACTIONS: Action[] = [
     shortcut: 'Mod+Shift+F',
     keywords: 'zen distraction free writing fullscreen',
     run: () => setUi({ focusMode: !getUi().focusMode }),
+  },
+  {
+    id: 'view.fullscreen',
+    label: 'Full screen',
+    group: 'View',
+    icon: Fullscreen,
+    shortcut: ACTION_SHORTCUTS.fullscreen,
+    keywords: 'fullscreen window whole screen maximize f11',
+    enabled: () => Boolean(desktop?.toggleFullscreen),
+    run: () => void desktop?.toggleFullscreen?.().catch(() => undefined),
   },
   {
     id: 'view.theme',

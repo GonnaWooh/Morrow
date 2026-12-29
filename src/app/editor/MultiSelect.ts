@@ -5,10 +5,12 @@ import type { EditorState, Transaction } from '@tiptap/pm/state';
 import { Decoration, DecorationSet } from '@tiptap/pm/view';
 import type { EditorView } from '@tiptap/pm/view';
 import { isMac } from '../platform/desktop';
+import { BlocksSelection } from './BlocksSelection';
 
-// words picked in several places at once: ctrl, or cmd on a mac, held while dragging over more words keeps
-// what was picked before, the way a word processor does. a copy then takes every piece, in page order, each
-// on a line of its own. a plain click, or any change to the page, lets the pieces go
+// words picked in several places at once: ctrl, or cmd on a mac, held while dragging over more words in a
+// block keeps what was picked before, the way a word processor does. a copy then takes every piece, in page
+// order, each on a line of its own. a plain click, or any change to the page, lets the pieces go. a drag over
+// more than one block picks the blocks instead, see BlockSelect
 export interface Piece {
   from: number;
   to: number;
@@ -44,7 +46,13 @@ export function piecesForClipboard(view: EditorView, pieces: Piece[]): { html: s
   const text: string[] = [];
   for (const piece of pieces) {
     const slice = view.state.doc.slice(piece.from, piece.to);
-    const serialized = view.serializeForClipboard(new Slice(Fragment.from(slice.content), 0, 0));
+    // words from inside a line are put in a line of their own, joined straight onto the next piece they
+    // would run into its words, Text 1.Text 2
+    const inline = slice.content.firstChild?.isInline ?? false;
+    const content = inline
+      ? Fragment.from(view.state.schema.nodes.paragraph!.create(null, slice.content))
+      : slice.content;
+    const serialized = view.serializeForClipboard(new Slice(content, 0, 0));
     html.push(serialized.dom.innerHTML);
     text.push(view.state.doc.textBetween(piece.from, piece.to, '\n', '\n'));
   }
@@ -71,7 +79,8 @@ export const MultiSelect = Extension.create({
             if (!value.length) return value;
             // an edit moves everything around, the pieces go. so does a selection made without the modifier,
             // which the mouse handlers below mark
-            if (tr.docChanged || tr.getMeta('multiSelectClear')) return [];
+            if (tr.docChanged || tr.getMeta('multiSelectClear') || tr.selection instanceof BlocksSelection)
+              return [];
             return value;
           },
         },
@@ -106,6 +115,7 @@ export const MultiSelect = Extension.create({
               setTimeout(() => {
                 if (view.isDestroyed) return;
                 const { state } = view;
+                if (state.selection instanceof BlocksSelection) return;
                 if (!state.selection.empty) view.dispatch(keepPiece(state.tr, kept, state));
                 else {
                   const restore = TextSelection.create(

@@ -1,7 +1,8 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { en } from './locales/en';
 import { es } from './locales/es';
 import { pt } from './locales/pt';
+import { ru } from './locales/ru';
 import { ko } from './locales/ko';
 import { t } from './index';
 
@@ -65,4 +66,45 @@ describe('i18n locales', () => {
     expect(t('settings.title', undefined, 'ko')).toBe('설정');
     expect(t('settings.sections.appearance', undefined, 'ko')).toBe('화면 모양');
   });
+});
+
+describe('locale placeholders', () => {
+  const valueAt = (obj: unknown, key: string): string =>
+    key.split('.').reduce<unknown>((at, part) => (at as Record<string, unknown>)[part], obj) as string;
+  const placeholders = (text: string) => [...text.matchAll(/\{(\w+)\}/g)].map((match) => match[1]).sort();
+
+  it.each([
+    ['ru', ru],
+    ['ko', ko],
+  ] as const)('%s matches English keys and placeholders', (_, locale) => {
+    const keys = collectKeys(en);
+    expect(collectKeys(locale).sort()).toEqual([...keys].sort());
+    const wrong = keys.filter(
+      (key) => placeholders(valueAt(locale, key)).join() !== placeholders(valueAt(en, key)).join(),
+    );
+    expect(wrong).toEqual([]);
+  });
+
+  it('uses Russian when picked', () => {
+    expect(t('common.cancel', undefined, 'ru')).toBe('Отмена');
+    expect(t('database.rows', { count: 5 }, 'ru')).toBe('Строк: 5');
+  });
+});
+
+it.each([
+  ['ko', 'ko'],
+  ['ko-KR', 'ko'],
+  ['kok-IN', 'en'],
+  ['koi-RU', 'en'],
+])('chooses the default language for %s', async (language, expected) => {
+  vi.resetModules();
+  vi.stubGlobal('navigator', { language });
+  vi.stubGlobal('localStorage', { getItem: () => null });
+  try {
+    const { getPreferences } = await import('../platform/preferences');
+    expect(getPreferences().locale).toBe(expected);
+  } finally {
+    vi.unstubAllGlobals();
+    vi.resetModules();
+  }
 });

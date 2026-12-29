@@ -1,6 +1,6 @@
 import { lazy, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { t } from './i18n';
-import { allActions, matchesShortcut, runAction } from './actions';
+import { ACTION_SHORTCUTS, allActions, matchesShortcut, runAction } from './actions';
 import { CommandPalette } from './components/CommandPalette';
 import { Dialogs } from './components/Dialogs';
 import { ReviewView } from './components/ReviewView';
@@ -12,13 +12,17 @@ import { TabBar } from './components/TabBar';
 import { SearchView } from './components/SearchView';
 import { Sidebar } from './components/Sidebar';
 import { HomeView } from './components/Home';
+import { Peek } from './components/Peek';
 import { ArchiveView, TasksView, TrashView } from './components/Views';
+import { NotificationsView } from './components/NotificationsView';
+import { flushNotifications } from './notifications';
 import { TemplatesView } from './components/TemplatesView';
 import { JournalView } from './components/JournalView';
 import { FilesView } from './components/FilesView';
 import { commitEditors, ownsUndo, undoRedo } from './editor/commits';
 import { captureFilesToToday, captureToToday, ensureToday, writeAutoBackup } from './operations';
 import { dateKey, findDailyNote } from '../core/daily';
+import { displayTitle } from '../core/model';
 import { startAutoSync, syncWith } from './sync';
 import { startUpdateChecks } from './updates';
 import { desktop, isMac, watchTitleBar } from './platform/desktop';
@@ -29,7 +33,8 @@ import {
   setPreferences,
   usePreferences,
 } from './platform/preferences';
-import type { Palette } from './platform/preferences';
+import type { Palette, Preferences } from './platform/preferences';
+import { openedPage, takeOpened } from './platform/openedFile';
 import { navigate, openPage, parseRoute, routeHash, useRoute } from './router';
 import type { Route } from './router';
 import { getUi, openDialog, setUi, toast, useUi } from './ui';
@@ -42,11 +47,13 @@ import {
   PaneContext,
   setActivePane,
   startTabs,
+  usePeek,
   useTabs,
 } from './tabs';
 import type { PaneId } from './tabs';
 import { flushPlaces } from './readingPlace';
-import { clearPropertyHistory, getSession, getState } from './workspace';
+import { switchVault } from './vaults';
+import { getSession, getState, movePropertyHistory, useWorkspace } from './workspace';
 
 const AUTO_BACKUP_MS = 10 * 60 * 1000;
 
@@ -93,6 +100,13 @@ function useGlobalShortcuts() {
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.defaultPrevented || event.isComposing) return;
       const ui = getUi();
+      // full screen is the window's own, so it goes in and out over a dialog too
+      const fullscreen = ACTION_SHORTCUTS.fullscreen;
+      if (fullscreen && matchesShortcut(event, fullscreen)) {
+        event.preventDefault();
+        runAction('view.fullscreen');
+        return;
+      }
       if (ui.dialog) return;
       if (event.key === 'Escape' && ui.focusMode && !ui.palette) {
         setUi({ focusMode: false });
@@ -133,9 +147,12 @@ function useGlobalShortcuts() {
 }
 
 // the mouse pointer hides while typing and comes back when the mouse moves, the way the electron app did
-// and the system does in its own text fields. the web view on windows leaves it standing over the words
+// and the system does in its own text fields. the web view on windows leaves it standing over the words, a
+// mac hides it by itself. leaving the window shows it again, switching to another desktop of a mac with it
+// hidden left it gone there too
 function useHidePointerWhileTyping() {
   useEffect(() => {
+    if (isMac) return;
     const root = document.documentElement;
     let hidden = false;
     const onKey = (event: KeyboardEvent) => {
@@ -152,13 +169,25 @@ function useHidePointerWhileTyping() {
       hidden = false;
       delete root.dataset.typing;
     };
+    const show = () => {
+      hidden = false;
+      delete root.dataset.typing;
+    };
+    const onHidden = () => document.visibilityState === 'hidden' && show();
     window.addEventListener('keydown', onKey, true);
     window.addEventListener('pointermove', onMove, true);
     window.addEventListener('pointerdown', onMove, true);
+    window.addEventListener('blur', show);
+    document.addEventListener('mouseleave', show);
+    document.addEventListener('visibilitychange', onHidden);
     return () => {
+      show();
       window.removeEventListener('keydown', onKey, true);
       window.removeEventListener('pointermove', onMove, true);
       window.removeEventListener('pointerdown', onMove, true);
+      window.removeEventListener('blur', show);
+      document.removeEventListener('mouseleave', show);
+      document.removeEventListener('visibilitychange', onHidden);
     };
   }, []);
 }
@@ -239,6 +268,7 @@ function useLifecycle() {
         commitEditors();
         flushPlaces();
         await session.flush();
+        await flushNotifications();
         await writeAutoBackup();
         return;
       }
@@ -294,7 +324,14 @@ function viewFor(route: Route) {
     case 'page':
       return <PageView key={route.id} id={route.id} find={route.find} anchor={route.anchor ?? null} />;
     case 'tasks':
-      return <TasksView />;
+      return (
+        <TasksView
+          key={route.day ? `${route.day}|${route.event ?? ''}` : ''}
+          focus={route.day ? { day: route.day, event: route.event ?? null } : null}
+        />
+      );
+    case 'notifications':
+      return <NotificationsView />;
     case 'templates':
       return <TemplatesView />;
     case 'journal':
@@ -345,7 +382,7 @@ function usePaneSize(ref: React.RefObject<HTMLElement | null>): PaneSize {
   return size;
 }
 
-// one side of the window's content, a split tab shows two of these
+// one side of the window's content, a split tab shows two of these. the window over the page is one as well
 function Pane({
   pane,
   route,
@@ -368,8 +405,8 @@ function Pane({
         data-size={size}
         style={style}
         aria-label={pane === 'side' ? t('tabs.secondPage') : undefined}
-        onPointerDownCapture={() => setActivePane(pane)}
-        onFocusCapture={() => setActivePane(pane)}
+        onPointerDownCapture={() => pane !== 'peek' && setActivePane(pane)}
+        onFocusCapture={() => pane !== 'peek' && setActivePane(pane)}
       >
         <ErrorBoundary resetKey={routeHash(route)}>
           <Suspense fallback={<div className="view" aria-busy="true" />}>{viewFor(route)}</Suspense>
@@ -476,18 +513,17 @@ function ZoomLevel() {
   );
 }
 
-// true for a moment after the sidebar is shown or hidden, while it slides
+// true for a moment after the sidebar is shown or hidden, while it slides. it is true in the same render that
+// shows or hides it, so the sidebar has its transition when it moves, set a render later it snapped
 function useSidebarSlide(open: boolean): boolean {
-  const [sliding, setSliding] = useState(false);
-  const was = useRef(open);
+  const [slide, setSlide] = useState({ open, sliding: false });
+  if (slide.open !== open) setSlide({ open, sliding: true });
   useEffect(() => {
-    if (was.current === open) return;
-    was.current = open;
-    setSliding(true);
-    const timer = setTimeout(() => setSliding(false), 240);
+    if (!slide.sliding) return;
+    const timer = setTimeout(() => setSlide((current) => ({ ...current, sliding: false })), 240);
     return () => clearTimeout(timer);
-  }, [open]);
-  return sliding;
+  }, [slide]);
+  return slide.sliding || slide.open !== open;
 }
 
 let started = false;
@@ -507,11 +543,27 @@ function useStartPage() {
   }, []);
 }
 
-export function App() {
-  const route = useRoute();
-  const ui = useUi();
-  const prefs = usePreferences();
-  const tabs = useTabs();
+// a markdown file opened from the system's file manager comes up in the vault it is in
+function useOpenedFiles() {
+  useEffect(
+    () =>
+      desktop?.vault?.onOpened?.(() => {
+        void takeOpened().then(async (opened) => {
+          if (!opened) return;
+          const session = getSession();
+          if (opened.vault !== session.location) {
+            await switchVault(opened.vault);
+            return;
+          }
+          const id = openedPage(getState(), (page) => session.pathOf(page));
+          if (id) openPage(id);
+        });
+      }),
+    [],
+  );
+}
+
+function useLook(prefs: Preferences) {
   useTheme(prefs.theme, prefs.palette);
   useEffect(() => {
     const root = document.documentElement;
@@ -522,13 +574,94 @@ export function App() {
     if (prefs.accent === 'custom') root.style.setProperty('--custom-accent', prefs.accentColor);
     else root.style.removeProperty('--custom-accent');
   }, [prefs.accent, prefs.colorful, prefs.textScale, prefs.accentColor]);
-  useGlobalShortcuts();
-  useCopyToast();
   useEffect(() => applySpellcheck(prefs.spellcheck), [prefs.spellcheck]);
+  useCopyToast();
+  useHidePointerWhileTyping();
+}
+
+// what still works around a file opened by itself, everything else belongs to a vault
+const FILE_ACTIONS = new Set(['page.find', 'view.reading', 'view.focus', 'view.fullscreen']);
+
+// the window of one markdown file that is in no vault: the page and nothing around it
+export function FileWindow({ id }: { id: string }) {
+  const prefs = usePreferences();
+  useLook(prefs);
+  const page = useWorkspace().pages[id];
+  const title = page ? displayTitle(page) : '';
+  useEffect(() => {
+    const session = getSession();
+    const flush = () => {
+      commitEditors();
+      return session.flush();
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.isComposing) return;
+      const redo = matchesShortcut(event, 'Mod+Shift+Z') || matchesShortcut(event, 'Mod+Y');
+      if (redo || matchesShortcut(event, 'Mod+Z')) {
+        if (ownsUndo(event.target)) return;
+        event.preventDefault();
+        undoRedo(redo ? 'redo' : 'undo');
+        return;
+      }
+      const action = allActions().find(
+        (item) => FILE_ACTIONS.has(item.id) && item.shortcut && matchesShortcut(event, item.shortcut),
+      );
+      if (!action) return;
+      event.preventDefault();
+      runAction(action.id);
+    };
+    const onVisibility = () => document.visibilityState === 'hidden' && void flush();
+    // a link to a page the file names goes nowhere, there is no vault to look in
+    const here = routeHash({ name: 'page', id, find: null });
+    const stay = () => {
+      if (window.location.hash !== here) history.replaceState(null, '', here);
+    };
+    stay();
+    window.addEventListener('hashchange', stay);
+    window.addEventListener('keydown', onKeyDown);
+    document.addEventListener('visibilitychange', onVisibility);
+    const stop = desktop?.onCommand(async (command) => {
+      if (command === 'app.prepareToClose') await flush();
+      else if (command === 'edit.undo' || command === 'edit.redo')
+        undoRedo(command === 'edit.undo' ? 'undo' : 'redo');
+    });
+    return () => {
+      window.removeEventListener('hashchange', stay);
+      window.removeEventListener('keydown', onKeyDown);
+      document.removeEventListener('visibilitychange', onVisibility);
+      stop?.();
+    };
+  }, [id]);
+  return (
+    <div className="app sidebar-collapsed single-file">
+      <main className="main">
+        <div className="tab-bar">
+          <span className="single-file-name" title={getSession().pathOf(id) ?? title}>
+            {title}
+          </span>
+        </div>
+        <div className="panes">
+          <Pane pane="main" route={{ name: 'page', id, find: null }} active />
+        </div>
+      </main>
+      <Dialogs />
+      <Toasts />
+      <ZoomLevel />
+    </div>
+  );
+}
+
+export function App() {
+  const route = useRoute();
+  const ui = useUi();
+  const prefs = usePreferences();
+  const tabs = useTabs();
+  useLook(prefs);
+  useGlobalShortcuts();
+  useOpenedFiles();
   useEffect(() => startTabs(), []);
   useStartPage();
   useLifecycle();
-  useHidePointerWhileTyping();
   useSharedText();
   // the first time morrow opens on this computer it says hello and asks how it should look
   useEffect(() => {
@@ -539,14 +672,16 @@ export function App() {
 
   useEffect(() => {
     setUi({ mobileSidebar: false, sidebarPeek: false });
-    // undoing a property change on a page no longer in view would happen out of sight
-    clearPropertyHistory();
+    movePropertyHistory(route.name === 'page' ? route.id : route.name);
   }, [route]);
   useSidebarPeek(!prefs.sidebarOpen && prefs.sidebarPeek && ui.sidebarPeek);
   const sliding = useSidebarSlide(prefs.sidebarOpen);
 
   const side = tabs.tabs.find((tab) => tab.id === tabs.active)?.side ?? null;
   const sideRoute = useMemo(() => (side ? parseRoute(side.hash) : null), [side]);
+  const peek = usePeek();
+  const peekRoute = useMemo(() => (peek ? parseRoute(peek) : null), [peek]);
+  const peekPage = peekRoute?.name === 'page' ? getState().pages[peekRoute.id] : undefined;
 
   return (
     <div
@@ -583,6 +718,11 @@ export function App() {
           )}
         </div>
       </main>
+      {peekRoute && (
+        <Peek label={peekPage ? displayTitle(peekPage) : ''}>
+          <Pane pane="peek" route={peekRoute} active />
+        </Peek>
+      )}
       {prefs.assistant && prefs.assistantOpen && (desktop?.assistant || desktop?.acp) && (
         <Suspense fallback={null}>
           <AssistantPanel />

@@ -1,9 +1,11 @@
 import katex from 'katex';
 import {
   ArrowUp,
+  Brain,
   Check,
   CircleAlert,
   FileText,
+  Globe,
   Loader2,
   Plus,
   Search,
@@ -21,15 +23,16 @@ import { displayTitle } from '../../core/model';
 import { resolveLinkTarget } from '../../core/search';
 import { docToHtml } from '../../core/site';
 import { formatShortcut } from '../actions';
+import { Select } from '../components/Select';
 import { openHref } from '../editor/EditorMenus';
 import { desktop } from '../platform/desktop';
 import type { AssistantSettings } from '../platform/desktop';
 import { getPreferences, setPreferences, usePreferences } from '../platform/preferences';
 import { openDialog } from '../ui';
 import { getState } from '../workspace';
-import { SETTINGS_CHANGED } from './AssistantSettings';
+import { SEARCH_NAMES, SETTINGS_CHANGED } from './AssistantSettings';
 import { AgentClientView } from './AgentClientView';
-import { answerProposal, newChat, sendMessage, stopTurn, undoChange, useChat } from './chat';
+import { answerProposal, newChat, searchesItself, sendMessage, stopTurn, undoChange, useChat } from './chat';
 import { clearSelection, useAttachedSelection } from './selection';
 import type { ChatItem } from './chat';
 import { t } from '../i18n';
@@ -115,7 +118,7 @@ function Diff({ before, after }: { before: string; after: string }) {
 }
 
 function ToolLine({ item }: { item: Extract<ChatItem, { kind: 'tool' }> }) {
-  const Icon = item.name === 'search_pages' ? Search : FileText;
+  const Icon = item.name === 'search_pages' ? Search : item.name === 'web_search' ? Globe : FileText;
   if (!item.proposal)
     return (
       <div className={`assistant-tool is-${item.status}`}>
@@ -222,6 +225,7 @@ function ApiAssistantPanel({
   startResize: (event: React.PointerEvent) => void;
 }) {
   const chat = useChat();
+  const prefs = usePreferences();
   const [settings, setSettings] = useState<AssistantSettings | null>(null);
   const [text, setText] = useState('');
   const list = useRef<HTMLDivElement>(null);
@@ -243,8 +247,6 @@ function ApiAssistantPanel({
   useEffect(() => {
     if (ready) input.current?.focus();
   }, [ready]);
-  const label = settings?.providers.find((item) => item.id === settings.provider)?.label ?? '';
-
   const highlighted = useAttachedSelection();
   // highlighting text to ask about brings the cursor here, ready to type
   useEffect(() => {
@@ -277,11 +279,6 @@ function ApiAssistantPanel({
       />
       <header className="assistant-header">
         <strong>{t('settings.sections.assistant')}</strong>
-        {settings?.model && (
-          <span className="assistant-model" title={`${label}, ${settings.model}`}>
-            {settings.model}
-          </span>
-        )}
         <span className="assistant-header-actions">
           <button
             type="button"
@@ -343,6 +340,14 @@ function ApiAssistantPanel({
             return (
               <div key={item.id} className={`assistant-note is-${item.tone}`}>
                 {item.text}
+                {item.newChat && (
+                  <>
+                    {' '}
+                    <button type="button" className="link-button" onClick={newChat}>
+                      {t('assistant.newChat')}
+                    </button>
+                  </>
+                )}
               </div>
             );
           return <ToolLine key={item.id} item={item} />;
@@ -380,7 +385,7 @@ function ApiAssistantPanel({
         </div>
       )}
       <form
-        className="assistant-input"
+        className="assistant-input has-tools"
         onSubmit={(event) => {
           event.preventDefault();
           submit();
@@ -407,6 +412,37 @@ function ApiAssistantPanel({
             }
           }}
         />
+        {settings && (settings.hasKey || !providerNeedsKey(settings)) && (
+          <ModelPicker settings={settings} busy={chat.busy} onPicked={setSettings} />
+        )}
+        <div className="assistant-options">
+          {settings && (
+            <button
+              type="button"
+              className={`icon-button assistant-option${prefs.assistantWebSearch ? ' is-on' : ''}`}
+              aria-label={t('assistant.webSearch')}
+              aria-pressed={prefs.assistantWebSearch}
+              title={
+                searchesItself(settings)
+                  ? t('assistant.webSearch')
+                  : t('assistant.webSearchWith', { name: SEARCH_NAMES[settings.search.provider] })
+              }
+              onClick={() => setPreferences({ assistantWebSearch: !prefs.assistantWebSearch })}
+            >
+              <Globe size={15} />
+            </button>
+          )}
+          <button
+            type="button"
+            className={`icon-button assistant-option${prefs.assistantReasoning ? ' is-on' : ''}`}
+            aria-label={t('assistant.reasoning')}
+            aria-pressed={prefs.assistantReasoning}
+            title={t('assistant.reasoning')}
+            onClick={() => setPreferences({ assistantReasoning: !prefs.assistantReasoning })}
+          >
+            <Brain size={15} />
+          </button>
+        </div>
         {chat.busy ? (
           <button
             type="button"
@@ -430,6 +466,47 @@ function ApiAssistantPanel({
         )}
       </form>
     </aside>
+  );
+}
+
+// the model the conversation goes on with. the service is only asked for its models once the list is opened
+function ModelPicker({
+  settings,
+  busy,
+  onPicked,
+}: {
+  settings: AssistantSettings;
+  busy: boolean;
+  onPicked: (settings: AssistantSettings) => void;
+}) {
+  const from = `${settings.provider}|${settings.baseUrl}`;
+  const [listed, setListed] = useState<{ from: string; models: string[]; error: string | null } | null>(null);
+  const known = listed?.from === from ? listed : null;
+  const label = settings.providers.find((item) => item.id === settings.provider)?.label ?? '';
+  return (
+    <Select
+      className="model-button"
+      label={`${t('assistant.model')}, ${label}`}
+      placeholder={t('assistant.chooseModel')}
+      value={settings.model || null}
+      options={(known?.models ?? []).map((model) => ({ value: model, label: model }))}
+      note={known ? (known.error ?? t('assistant.noModels')) : t('assistant.loadingModels')}
+      disabled={busy}
+      onOpen={() => {
+        if (known?.error) setListed(null);
+        void desktop?.assistant
+          ?.models()
+          .then((result) =>
+            setListed({ from, models: result.models, error: result.ok ? null : (result.error ?? '') }),
+          );
+      }}
+      onChange={(model) =>
+        void desktop?.assistant?.configure({ model }).then((next) => {
+          onPicked(next);
+          window.dispatchEvent(new Event(SETTINGS_CHANGED));
+        })
+      }
+    />
   );
 }
 

@@ -162,12 +162,26 @@
   margin-right: 0;
   padding-inline-start: 1em;
   border-inline-start: 3px solid var(--border-strong);
+}
+
+/* the colours of a quote sit in :where, which any other rule wins over. a colour given to quotes in
+   someone's own css then holds for a large one as well */
+:where(.prose blockquote) {
   color: var(--text-muted);
-  font-style: italic;
 }
 
 .prose blockquote p + p {
   margin-top: 0.4em;
+}
+
+/* a pull quote, larger than the words around it */
+.prose blockquote.quote-large {
+  font-size: 1.35em;
+  line-height: 1.45;
+}
+
+:where(.prose blockquote.quote-large) {
+  color: var(--text);
 }
 
 .prose hr {
@@ -688,6 +702,19 @@
   vertical-align: top;
 }
 
+/* as wide as the picture, so its caption starts and ends where the picture does */
+.prose .image-holder {
+  display: inline-block;
+  max-width: 100%;
+  vertical-align: top;
+}
+.prose .image-holder > .image-caption {
+  width: 0;
+  min-width: max(100%, 160px);
+}
+.prose .image-block.is-linked img {
+  cursor: pointer;
+}
 .prose .image-block img {
   display: block;
   max-width: 100%;
@@ -721,6 +748,8 @@
   right: 8px;
 }
 .prose .image-block:hover .image-resize,
+.prose .web-embed:hover .image-resize,
+.prose .web-embed-block.ProseMirror-selectednode .image-resize,
 .prose .image-block.ProseMirror-selectednode .image-resize {
   opacity: 1;
 }
@@ -736,6 +765,84 @@
   font-size: var(--text-sm);
   color: var(--text-muted);
   background: var(--hover);
+}
+
+/* the words under a picture */
+.prose .image-caption {
+  display: block;
+  margin-top: 6px;
+  font-size: 0.875em;
+  line-height: 1.5;
+  color: var(--text-muted);
+  text-align: left;
+  outline: none;
+  cursor: text;
+}
+.prose .image-block.is-align-right .image-caption {
+  text-align: right;
+}
+.prose .image-caption:empty::before {
+  content: attr(data-placeholder);
+  color: var(--text-faint);
+  opacity: 0.7;
+}
+.prose .image-caption[hidden],
+.prose .image-block.is-missing .image-caption {
+  display: none;
+}
+
+/* a small ALT badge in the picture's corner, its field describes the picture to someone who can't see it */
+.prose .image-alt-badge {
+  position: absolute;
+  right: 8px;
+  bottom: 8px;
+  padding: 1px 6px;
+  border: 0;
+  border-radius: 4px;
+  background: rgba(0, 0, 0, 0.6);
+  color: #fff;
+  font: 600 10px/16px var(--font-ui);
+  letter-spacing: 0.04em;
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity 120ms;
+}
+/* there only once the picture has alt text, which is added from its menu */
+.prose .image-alt-badge:not(.has-alt) {
+  display: none;
+}
+.prose .image-block:hover .image-alt-badge,
+.prose .image-block.ProseMirror-selectednode .image-alt-badge,
+.prose .image-alt-badge:focus-visible {
+  opacity: 1;
+}
+.prose .image-alt-box {
+  position: absolute;
+  right: 8px;
+  bottom: 32px;
+  width: min(300px, calc(100% - 16px));
+  padding: 6px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--popover);
+  box-shadow: var(--shadow-popover);
+  z-index: 5;
+}
+.prose .image-alt-box textarea {
+  display: block;
+  width: 100%;
+  resize: none;
+  border: 0;
+  outline: none;
+  background: transparent;
+  color: var(--text);
+  font: var(--text-sm) / 1.4 var(--font-ui);
+}
+@media print {
+  .prose .image-alt-badge,
+  .prose .image-alt-box {
+    display: none;
+  }
 }
 
 .prose .file-block {
@@ -894,6 +1001,15 @@
   margin-top: 0.45em;
 }
 
+/* paper can't be opened, so every toggle of a page saved as a pdf is */
+.is-printing .prose [data-type='detailsContent'][hidden] {
+  display: block;
+}
+.is-printing .prose .toggle > button::before {
+  transform: rotate(45deg);
+  transition: none;
+}
+
 .prose summary.is-empty::before {
   content: attr(data-placeholder);
   float: left;
@@ -1023,6 +1139,13 @@
   pointer-events: none;
   will-change: transform;
 }
+.block-drag-ghost img {
+  display: block;
+  max-width: 160px;
+  max-height: 100px;
+  margin: 2px -4px;
+  border-radius: var(--radius-sm);
+}
 .block-drag-ghost[data-count]::after {
   content: attr(data-count);
   margin-left: 8px;
@@ -1104,6 +1227,48 @@ html.is-dragging-blocks * {
   }
 }
 
+/* the line between two columns side by side, dragged to give one of them more of the row */
+.column-divider {
+  position: absolute;
+  width: 16px;
+  display: flex;
+  justify-content: center;
+  cursor: col-resize;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 120ms var(--ease);
+}
+.column-divider::after {
+  content: '';
+  width: 2px;
+  border-radius: 1px;
+  background: var(--border-strong);
+  transition: background-color 120ms var(--ease);
+}
+.column-divider.is-visible {
+  opacity: 1;
+  pointer-events: auto;
+}
+.column-divider:hover::after,
+.column-divider.is-active::after {
+  background: var(--accent);
+}
+html.is-resizing-columns,
+html.is-resizing-columns * {
+  cursor: col-resize !important;
+  user-select: none;
+}
+@media (pointer: coarse) {
+  .column-divider {
+    display: none;
+  }
+}
+@media print {
+  .column-divider {
+    display: none;
+  }
+}
+
 /* a picture set to one side of the page */
 .prose .image-block.is-align-left {
   text-align: left;
@@ -1141,4 +1306,122 @@ html.is-dragging-blocks * {
   text-decoration-skip-ink: none;
   text-underline-offset: 3px;
   text-decoration-thickness: 1px;
+}
+/* paper never shows them */
+.is-printing .ProseMirror .spell-error {
+  text-decoration: none;
+}
+@media print {
+  .ProseMirror .spell-error {
+    text-decoration: none;
+  }
+}
+
+/* a picture over the whole window, the page faintly behind it */
+.lightbox {
+  position: fixed;
+  inset: 0;
+  z-index: 200;
+  display: flex;
+  flex-direction: column;
+  background: rgba(15, 15, 15, 0.82);
+  animation: lightbox-in 140ms var(--ease);
+}
+@keyframes lightbox-in {
+  from {
+    opacity: 0;
+  }
+}
+.lightbox-stage {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  padding: 48px 48px 88px;
+  overflow: hidden;
+}
+.lightbox-stage img {
+  max-width: 100%;
+  max-height: 100%;
+  object-fit: contain;
+  border-radius: 4px;
+  transition: transform 80ms linear;
+  cursor: zoom-in;
+  user-select: none;
+}
+.lightbox-caption {
+  max-width: 720px;
+  color: rgba(255, 255, 255, 0.82);
+  font: var(--text-sm) / 1.5 var(--font-ui);
+  text-align: center;
+}
+.lightbox-bar {
+  position: absolute;
+  left: 50%;
+  bottom: 24px;
+  transform: translateX(-50%);
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 4px 6px;
+  border-radius: 10px;
+  background: rgba(30, 30, 30, 0.92);
+  box-shadow: 0 8px 30px rgba(0, 0, 0, 0.35);
+  color: #fff;
+  font: var(--text-sm) var(--font-ui);
+}
+.lightbox-bar .icon-button {
+  color: #fff;
+}
+.lightbox-bar .icon-button:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.12);
+}
+.lightbox-bar .icon-button:disabled {
+  opacity: 0.35;
+}
+.lightbox-count {
+  min-width: 48px;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+  opacity: 0.85;
+}
+.lightbox-zoom {
+  min-width: 52px;
+  padding: 4px 6px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: #fff;
+  font: inherit;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+}
+.lightbox-zoom:hover {
+  background: rgba(255, 255, 255, 0.12);
+}
+.lightbox-divider {
+  width: 1px;
+  height: 18px;
+  margin: 0 4px;
+  background: rgba(255, 255, 255, 0.2);
+}
+
+/* the words and characters selected, in the corner while there are some */
+.selection-count {
+  position: fixed;
+  right: 18px;
+  bottom: 14px;
+  z-index: 30;
+  padding: 3px 10px;
+  border: 1px solid var(--border);
+  border-radius: 99px;
+  background: var(--popover);
+  box-shadow: var(--shadow-popover);
+  color: var(--text-muted);
+  font: var(--text-xs) var(--font-ui);
+  font-variant-numeric: tabular-nums;
+  pointer-events: none;
 }

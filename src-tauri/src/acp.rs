@@ -427,6 +427,66 @@ fn resolve_agent_launch(cfg: &StoredConfig, agent_id: &str) -> Result<LaunchSpec
     Err(format!("Unknown ACP agent '{agent_id}'."))
 }
 
+// the node versions nvm keeps, the newest first
+#[cfg(not(windows))]
+fn nvm_bins(home: &Path) -> Vec<PathBuf> {
+    let root = std::env::var_os("NVM_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".nvm"))
+        .join("versions")
+        .join("node");
+    let mut found: Vec<PathBuf> = std::fs::read_dir(root)
+        .map(|items| {
+            items
+                .flatten()
+                .map(|item| item.path().join("bin"))
+                .collect()
+        })
+        .unwrap_or_default();
+    found.sort();
+    found.reverse();
+    found
+}
+
+// the PATH the user's own shell sets up, read once. a shell that takes too long is left behind
+#[cfg(not(windows))]
+fn login_shell_path() -> &'static Vec<PathBuf> {
+    static PATH: std::sync::OnceLock<Vec<PathBuf>> = std::sync::OnceLock::new();
+    PATH.get_or_init(|| {
+        let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".to_string());
+        let Ok(mut child) = std::process::Command::new(shell)
+            .args(["-ilc", "printf '\\n__MORROW_PATH__%s\\n' \"$PATH\""])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+        else {
+            return Vec::new();
+        };
+        let started = std::time::Instant::now();
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => break,
+                Ok(None) if started.elapsed() < std::time::Duration::from_secs(4) => {
+                    std::thread::sleep(std::time::Duration::from_millis(40))
+                }
+                _ => {
+                    let _ = child.kill();
+                    return Vec::new();
+                }
+            }
+        }
+        let mut text = String::new();
+        if let Some(mut out) = child.stdout.take() {
+            let _ = std::io::Read::read_to_string(&mut out, &mut text);
+        }
+        text.lines()
+            .find_map(|line| line.strip_prefix("__MORROW_PATH__"))
+            .map(|value| std::env::split_paths(value).collect())
+            .unwrap_or_default()
+    })
+}
+
 fn augmented_path(node_path: &str) -> String {
     let mut dirs: Vec<PathBuf> = Vec::new();
     let trimmed = node_path.trim();
@@ -462,6 +522,16 @@ fn augmented_path(node_path: &str) -> String {
         dirs.push(home.join(".local").join("bin"));
         dirs.push(home.join(".cargo").join("bin"));
         dirs.push(home.join(".volta").join("bin"));
+        // where the installers of agents and node versions put their commands
+        dirs.push(home.join(".opencode").join("bin"));
+        dirs.push(home.join(".bun").join("bin"));
+        dirs.push(home.join(".deno").join("bin"));
+        dirs.push(home.join("Library").join("pnpm"));
+        dirs.push(home.join(".local").join("share").join("pnpm"));
+        dirs.push(PathBuf::from("/opt/local/bin"));
+        dirs.extend(nvm_bins(&home));
+        // an app opened from the dock or a menu has none of the terminal's PATH, the login shell has it
+        dirs.extend(login_shell_path().iter().cloned());
     }
     if let Some(existing) = std::env::var_os("PATH") {
         dirs.extend(std::env::split_paths(&existing));
@@ -1372,6 +1442,8 @@ pub async fn start_or_load_session(params: StartSessionParams, hooks: Arc<HostHo
         "currentModeId": current_mode_id,
         "models": models,
         "currentModelId": current_model_id,
+        // where agents list their models and modes now, read by the page as it also comes in updates
+        "configOptions": session_res.get("configOptions"),
         "agentName": agent_name,
         "agentVersion": agent_version,
     })
@@ -1490,6 +1562,31 @@ pub async fn set_model(client_session_id: &str, model_id: &str) -> Value {
         .await
     {
         Ok(_) => json!({ "ok": true }),
+        Err(error) => json!({ "ok": false, "error": error }),
+    }
+}
+
+// the answer has every option as it is afterwards, another model can come with other choices
+pub async fn set_config(client_session_id: &str, config_id: &str, value: &str) -> Value {
+    let Some(runtime) = get_runtime(client_session_id).await else {
+        return json!({ "ok": false, "error": "Agent session is not running." });
+    };
+    let agent_session_id = runtime
+        .agent_session_id
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let Some(sid) = agent_session_id else {
+        return json!({ "ok": false, "error": "Missing agent sessionId." });
+    };
+    match runtime
+        .send_request(
+            "session/set_config_option",
+            json!({ "sessionId": sid, "configId": config_id, "value": value }),
+        )
+        .await
+    {
+        Ok(res) => json!({ "ok": true, "configOptions": res.get("configOptions") }),
         Err(error) => json!({ "ok": false, "error": error }),
     }
 }

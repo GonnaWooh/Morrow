@@ -1,10 +1,12 @@
 // what the assistant can do with your pages. reading is free, every change is proposed first,
 // kept in page history before it happens, and can be undone from the chat
+import { canvasFromDoc, canvasMode } from '../../core/canvas';
 import { findDatabaseOf } from '../../core/database';
 import { dateKey } from '../../core/daily';
 import { validateDoc } from '../../core/doc';
 import { markdownToDoc } from '../../core/markdown/parse';
 import { docToMarkdown } from '../../core/markdown/serialize';
+import { mindOutline } from '../../core/mindmap';
 import { displayTitle, emptyDoc } from '../../core/model';
 import type { DocNode, PageId, PageMeta, WorkspaceState } from '../../core/model';
 import { pageIdByTitle, resolveLinkTarget, searchWorkspace } from '../../core/search';
@@ -41,6 +43,18 @@ export type ToolOutcome =
   { kind: 'result'; content: string; isError?: boolean } | { kind: 'proposal'; proposal: Proposal };
 
 const page = (description: string) => ({ type: 'string', description });
+
+// there only while web search is on and the model does not search by itself, see chat.ts
+export const WEB_SEARCH_TOOL: AssistantToolSpec = {
+  name: 'web_search',
+  description:
+    'Search the web for something the pages do not say or that may have changed lately. Returns the title, address and a few lines of the pages found. Give the address of what you use as a link.',
+  parameters: {
+    type: 'object',
+    properties: { query: { type: 'string', description: 'What to look for, in plain words.' } },
+    required: ['query'],
+  },
+};
 
 export const TOOL_SPECS: AssistantToolSpec[] = [
   {
@@ -208,6 +222,16 @@ function findPage(state: WorkspaceState, reference: string): PageMeta {
   return found;
 }
 
+// the page a read_page call read, for sending its pictures after it
+export function pageReadBy(call: ToolCall): PageId | null {
+  if (call.name !== 'read_page') return null;
+  try {
+    return guarded(findPage(getState(), text(call.input, 'page'))).id;
+  } catch {
+    return null;
+  }
+}
+
 function guarded(found: PageMeta): PageMeta {
   if (found.encrypted || getSession().unreadable.has(found.id))
     throw new ToolError(
@@ -295,6 +319,12 @@ function readPage(state: WorkspaceState, found: PageMeta): string {
   }
   for (const [key, value] of Object.entries(found.extra)) lines.push(`${key}: ${JSON.stringify(value)}`);
   if (found.kind === 'canvas') {
+    const doc = state.docs[found.id];
+    if (canvasMode(doc) === 'mindmap') {
+      const titleOf = (id: PageId) => (state.pages[id] ? displayTitle(state.pages[id]) : null);
+      lines.push('', 'This is a mind map. Its topics:', '', mindOutline(canvasFromDoc(doc), titleOf));
+      return lines.join('\n');
+    }
     lines.push('', 'This is a canvas of cards and drawings. Its cards are not readable as text here.');
     return lines.join('\n');
   }

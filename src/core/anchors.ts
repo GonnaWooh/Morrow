@@ -37,17 +37,37 @@ export function anchorSlice(doc: DocNode, anchor: string): DocNode | null {
   return { type: 'doc', content: blocks.slice(start, end) };
 }
 
+const labels = new WeakMap<DocNode, Map<string, string | null>>();
+
+// what a link to one block says it is: the first words of the block, a picture's caption or alt text, or the
+// name of a file. null when there are none, or the block is gone
+export function blockLabel(doc: DocNode, anchor: string): string | null {
+  const known = labels.get(doc) ?? new Map<string, string | null>();
+  labels.set(doc, known);
+  const cached = known.get(anchor);
+  if (cached !== undefined) return cached;
+  const block = anchorSlice(doc, anchor)?.content?.[0];
+  const own = block?.attrs ?? {};
+  const words = (inlineText(block ?? { type: 'doc' }) || String(own.caption || own.alt || own.name || ''))
+    .replace(/\s+/g, ' ')
+    .trim();
+  const letters = [...words];
+  const label = letters.length > 60 ? `${letters.slice(0, 60).join('').trimEnd()}…` : words || null;
+  known.set(anchor, label);
+  return label;
+}
+
 // a page with the part an anchor points at written again, such as after it was edited where it is shown in
 // another page. the block keeps its ^id so links to it still find it. null when the part is gone
 export function replaceAnchorSlice(doc: DocNode, anchor: string, blocks: DocNode[]): DocNode | null {
   const top = doc.content ?? [];
   if (isBlockAnchor(anchor)) {
     const id = anchor.slice(1);
-    // the id goes on the first line of what replaces the block
+    // the id goes on the first line, picture or file of what replaces the block
     let placed = false;
     const keepId = (node: DocNode): DocNode => {
       if (placed) return node;
-      if (node.type === 'paragraph') {
+      if (node.type === 'paragraph' || node.type === 'image' || node.type === 'fileAttachment') {
         placed = true;
         return { ...node, attrs: { ...node.attrs, blockId: id } };
       }

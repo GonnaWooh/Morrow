@@ -9,6 +9,7 @@ import {
   convertValue,
   databaseFromTable,
   defaultDatabase,
+  duplicateRow,
   groupRows,
   inferType,
   visibleRows,
@@ -25,11 +26,13 @@ import {
 import { buildGraph, DEFAULT_GRAPH_OPTIONS } from './graph';
 import { activityWeeks, onThisDay, streak } from './insights';
 import { emptyWorkspace, newPageMeta } from './model';
+import { tableIntoDatabase } from './csvMerge';
+import { planArchiveImport } from './importer';
 import type { DocNode, PageMeta, ViewDef, WorkspaceState } from './model';
 import { unlinkedMentions } from './links';
 import { searchWorkspace } from './search';
 import { buildSite } from './site';
-import { planPull } from './sync';
+import { foldersToTidy, planPull } from './sync';
 import { collectTags, pagesWithTag } from './tags';
 import { applyTemplate, fillTemplate, formatDate, hasPlaceholder } from './templates';
 import { linkTargets, placePages } from './vault/layout';
@@ -138,6 +141,71 @@ describe('databases', () => {
   });
 });
 
+describe('csv into a database', () => {
+  it('fills properties with the same name, adds the others and names rows from the Name column', () => {
+    const database = defaultDatabase(id);
+    const [status] = database.properties;
+    const merged = tableIntoDatabase(
+      database,
+      ['Pages', 'Name', 'status', 'Empty'],
+      [
+        ['120', 'Dune', 'Done', ''],
+        ['300', 'Emma', 'Someday', ''],
+      ],
+      id,
+    );
+    const pages = merged.database.properties.find((prop) => prop.name === 'Pages')!;
+    expect(pages.type).toBe('number');
+    expect(merged.database.properties.some((prop) => prop.name === 'Empty')).toBe(false);
+    const someday = merged.database.properties
+      .find((prop) => prop.id === status!.id)!
+      .options.find((option) => option.name === 'Someday');
+    expect(someday).toBeTruthy();
+    expect(merged.rows.map((row) => row.title)).toEqual(['Dune', 'Emma']);
+    expect(merged.rows[1]!.values).toEqual({ [pages.id]: 300, [status!.id]: someday!.id });
+  });
+
+  it('makes a csv file on its own a database with a row for each line', () => {
+    let n = 0;
+    const plan = planArchiveImport(
+      emptyWorkspace(),
+      [{ path: 'Books.csv', data: new TextEncoder().encode('Name,Pages\nDune,412\nEmma,474\n') }],
+      null,
+      () => `p${n++}`,
+      1,
+    );
+    const book = plan.pages.find((page) => page.title === 'Books')!;
+    expect(book.kind).toBe('database');
+    expect(plan.pages.filter((page) => page.parentId === book.id).map((page) => page.title)).toEqual([
+      'Dune',
+      'Emma',
+    ]);
+  });
+});
+
+describe('names in a database', () => {
+  it('finds another row with the same name only when the database asks for each name once', () => {
+    const make = (uniqueNames: boolean) =>
+      run(
+        emptyWorkspace(),
+        {
+          type: 'page.create',
+          id: 'db',
+          parentId: null,
+          now: 1,
+          kind: 'database',
+          database: { properties: [], views: [], ...(uniqueNames ? { uniqueNames } : {}) },
+        },
+        { type: 'page.create', id: 'a', parentId: 'db', now: 2, title: 'Plan' },
+        { type: 'page.create', id: 'b', parentId: 'db', now: 3, title: ' plan ' },
+        { type: 'page.create', id: 'c', parentId: 'db', now: 4, title: 'Other' },
+      );
+    expect(duplicateRow(make(true), 'b')?.id).toBe('a');
+    expect(duplicateRow(make(true), 'c')).toBeNull();
+    expect(duplicateRow(make(false), 'b')).toBeNull();
+  });
+});
+
 describe('templates', () => {
   const date = new Date(2026, 9, 15, 9, 5);
   it('fills dates, times and titles like obsidian templates', () => {
@@ -199,6 +267,55 @@ describe('tags and graph', () => {
     ]);
     const withTags = buildGraph(state, { ...DEFAULT_GRAPH_OPTIONS, tags: true });
     expect(withTags.nodes.some((node) => node.id === '#ideas')).toBe(true);
+  });
+
+  it('puts files and missing pages in the graph, and filters it', () => {
+    const page = (id: string, title: string, parentId: string | null = null) =>
+      newPageMeta({ id, title, parentId, createdAt: 1 });
+    const link = (attrs: Record<string, unknown>) => ({ type: 'pageLink', attrs });
+    const text = (...content: DocNode[]): DocNode => ({
+      type: 'doc',
+      content: [{ type: 'paragraph', content }],
+    });
+    const small: WorkspaceState = {
+      pages: Object.fromEntries(
+        [page('work', 'Work'), page('one', 'One', 'work'), page('two', 'Two'), page('three', 'Three')].map(
+          (item) => [item.id, item],
+        ),
+      ),
+      docs: {
+        one: text(link({ id: 'two', label: 'Two' }), link({ id: null, target: 'Later', label: 'Later' })),
+        two: {
+          type: 'doc',
+          content: [
+            ...text(link({ id: 'one', label: 'One' }), link({ id: null, target: 'Three', label: 'Three' }))
+              .content!,
+            { type: 'image', attrs: { fileId: 'attachments/cat.png' } },
+          ],
+        },
+      },
+    };
+    const graph = (patch: object) => buildGraph(small, { ...DEFAULT_GRAPH_OPTIONS, ...patch });
+    expect(graph({}).links).toEqual([
+      { source: 'one', target: 'two', kind: 'link', both: true },
+      { source: 'two', target: 'three', kind: 'link' },
+    ]);
+    const all = graph({ files: true, missing: true }).nodes;
+    expect(all.filter((node) => !node.pageId).map((node) => [node.kind, node.label])).toEqual([
+      ['missing', 'Later'],
+      ['file', 'cat.png'],
+    ]);
+    const kept = (filter: string) =>
+      graph({ filter })
+        .nodes.map((node) => node.id)
+        .sort();
+    expect(kept('path:work')).toEqual(['one', 'work']);
+    expect(kept('-path:work')).toEqual(['three', 'two']);
+    expect(kept('-three -later')).toEqual(['work']);
+    expect(kept('path:work OR three')).toEqual(['one', 'three', 'two', 'work']);
+    // each step goes one link further and no more
+    expect(graph({ focus: 'one', depth: 1 }).nodes.map((node) => node.id)).toEqual(['one', 'two']);
+    expect(graph({ focus: 'one', depth: 2 }).nodes).toHaveLength(3);
   });
 });
 
@@ -388,6 +505,35 @@ describe('encrypted pages', () => {
 
 describe('sync between computers', () => {
   const day = new Date(2026, 9, 16);
+  it('takes a name spelled the mac way as the same file', () => {
+    const composed = 'Caf\u00e9.md';
+    const decomposed = 'Cafe\u0301.md';
+    const plan = planPull({ [composed]: 'a' }, { [decomposed]: 'b' }, { [composed]: 'a' }, 'PC', day);
+    expect(plan.actions).toEqual([{ kind: 'download', path: composed, hash: 'b', from: decomposed }]);
+    expect(Object.keys(plan.base)).toEqual([composed]);
+  });
+
+  it('leaves alone what a .morrowignore names, never taking it as deleted', () => {
+    const plan = planPull(
+      { 'a.md': '1' },
+      { 'a.md': '1', 'scene.blend': 'x' },
+      { 'a.md': '1', 'old.blend': 'y' },
+      'PC',
+      day,
+      new Set(['scene.blend', 'old.blend']),
+    );
+    expect(plan.actions).toEqual([]);
+    expect(plan.base).toEqual({ 'a.md': '1', 'old.blend': 'y' });
+  });
+
+  it('tidies the folders a pull emptied, the deepest first', () => {
+    expect(foldersToTidy(['Projects/Old/Notes/a.md', 'Projects/Old/b.md', 'top.md', '.trash/x.md'])).toEqual([
+      'Projects/Old/Notes',
+      'Projects/Old',
+      'Projects',
+    ]);
+  });
+
   // runs one pull, applying the plan to the local files the way the desktop app does
   const pull = (
     local: Record<string, string>,
@@ -399,10 +545,10 @@ describe('sync between computers', () => {
     const files = { ...local };
     for (const action of plan.actions) {
       if (action.kind === 'delete') delete files[action.path];
-      else if (action.kind === 'download') files[action.path] = remote[action.path]!;
+      else if (action.kind === 'download') files[action.path] = remote[action.from ?? action.path]!;
       else {
         files[action.copy] = files[action.path]!;
-        files[action.path] = remote[action.path]!;
+        files[action.path] = remote[action.from ?? action.path]!;
       }
     }
     return { files, base: plan.base };

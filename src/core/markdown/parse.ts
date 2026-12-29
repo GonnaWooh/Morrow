@@ -1,6 +1,8 @@
 import { formatRepeat, parseRepeat, REPEAT_MARK } from '../repeat';
 import MarkdownIt from 'markdown-it';
 import type { StateBlock, StateInline, Token } from 'markdown-it';
+import { commentMark, readCommentTag } from '../comments';
+import { pageHref } from '../links';
 import { BACKGROUND_HEX, calloutTone, COLORS, emptyDoc, nearestColor, TEXT_HEX } from '../model';
 import type { DocMark, DocNode, PageId } from '../model';
 import { inlineText } from '../doc';
@@ -9,15 +11,19 @@ import {
   BOOKMARK_PATTERN,
   MENTION_TITLE,
   BACKGROUND_PATTERN,
+  CAPTION_PATTERN,
   EMBED_TITLE_COMMENT,
   PREVIEW_COMMENT,
   calloutIcon,
+  columnWidth,
   LETTERS_COMMENT,
+  LARGE_QUOTE_COMMENT,
   HEADER_COLUMN,
   imageWidth,
   toggleLevel,
 } from './serialize';
-import { COLUMN_WIDTHS_PATTERN } from './serialize';
+import { blockBackground, COLUMN_WIDTHS_PATTERN, MERGED_CELLS_PATTERN } from './serialize';
+import type { CellSpan } from './serialize';
 
 export interface ParseOptions {
   // resolves a [[wiki link]] target, a title or a path inside the vault, to a page id
@@ -49,7 +55,7 @@ const MAX_INPUT = 5_000_000;
 // a checkbox is [ ] or [x], and notion's exports also write an empty box as [] or with a non-breaking space
 const TASK_PREFIX = /^\[([ \u00a0xX]?)\](?:\s+|$)/;
 // obsidian callouts and github alerts: > [!type]+ optional title
-const CALLOUT = /^\[!([A-Za-z][\w-]{0,30})(?:\|([^\]\n]{0,80}))?\]([+-]?)[ \t]*/;
+const CALLOUT = /^\[!([A-Za-z][\w-]{0,30})(?:\|([^\]\n]{0,200}))?\]([+-]?)[ \t]*/;
 const WIKI = /^(!?)\[\[([^[\]\n]{0,400}?)\]\]/;
 
 // [[target#anchor|alias]] and ![[embed]], before markdown links so the brackets are not read as one
@@ -221,11 +227,15 @@ export function markdownToDoc(source: string, options: ParseOptions = {}): DocNo
   // the widths from a comment above a table, for its cells
   let columnWidths: number[] = [];
   let tableWidths: number[] = [];
+  // cells merged in the next table, from the comment above it
+  let mergedCells: CellSpan[] = [];
+  let tableMerges: CellSpan[] = [];
 
   for (const token of tokens) {
     if (token.type !== 'table_open' && token.type !== 'html_block') {
       headerColumn = false;
       columnWidths = [];
+      mergedCells = [];
     }
     switch (token.type) {
       case 'paragraph_open':
@@ -253,6 +263,8 @@ export function markdownToDoc(source: string, options: ParseOptions = {}): DocNo
         headerColumn = false;
         tableWidths = columnWidths;
         columnWidths = [];
+        tableMerges = mergedCells;
+        mergedCells = [];
         open({ type: 'table', content: [] });
         break;
       case 'tr_open':
@@ -286,8 +298,12 @@ export function markdownToDoc(source: string, options: ParseOptions = {}): DocNo
       case 'bullet_list_close':
       case 'ordered_list_close':
       case 'list_item_close':
-      case 'table_close':
       case 'tr_close':
+        close();
+        break;
+      case 'table_close':
+        if (top().type === 'table') mergeCells(top(), tableMerges, tableWidths);
+        tableMerges = [];
         close();
         break;
       case 'inline': {
@@ -338,6 +354,20 @@ export function markdownToDoc(source: string, options: ParseOptions = {}): DocNo
             columnWidths = widths.split(/\s+/).map((width) => Math.min(2000, Number(width) || 0));
             break;
           }
+          const merged = MERGED_CELLS_PATTERN.exec(token.content.trim())?.[1];
+          if (merged) {
+            mergedCells = merged
+              .split(',')
+              .map((part) => part.trim().split(/\s+/).map(Number))
+              .filter((n) => n.length === 4 && n.every((v) => Number.isInteger(v) && v >= 0))
+              .map(([row, column, rows, columns]) => ({
+                row: row!,
+                column: column!,
+                rows: rows!,
+                columns: columns!,
+              }));
+            break;
+          }
         }
         {
           const color = BACKGROUND_PATTERN.exec(token.content.trim())?.[1];
@@ -363,8 +393,17 @@ export function markdownToDoc(source: string, options: ParseOptions = {}): DocNo
             note({ preview: true });
             break;
           }
+          const caption = CAPTION_PATTERN.exec(token.content.trim())?.[1];
+          if (caption) {
+            note({ caption });
+            break;
+          }
           if (token.content.trim() === LETTERS_COMMENT) {
             note({ type: 'a' });
+            break;
+          }
+          if (token.content.trim() === LARGE_QUOTE_COMMENT) {
+            note({ size: 'large' });
             break;
           }
         }
@@ -385,6 +424,36 @@ const CELL_ITEM_OPEN = /^<li\b([^>]*)>$/i;
 const CELL_ITEM_CLOSE = /^<\/li\s*>$/i;
 
 // a table cell is one line of markdown, lists in it are written as html tags, the way obsidian reads them
+// a table read from markdown has every cell of its grid, the comment above it says which ones were one
+// merged cell: the first takes the span and the ones it covers go
+function mergeCells(table: DocNode, spans: CellSpan[], widths: number[]): void {
+  const rows = table.content ?? [];
+  const covered = new Set<DocNode>();
+  for (const { row, column, rows: down, columns: across } of spans) {
+    if (down * across < 2) continue;
+    const anchor = rows[row]?.content?.[column];
+    if (!anchor || covered.has(anchor)) continue;
+    const cells: DocNode[] = [];
+    for (let r = row; r < row + down; r++)
+      for (let c = column; c < column + across; c++) {
+        const cell = rows[r]?.content?.[c];
+        if (cell && cell !== anchor) cells.push(cell);
+      }
+    // a span that runs off the table or over another merged cell is left as plain cells
+    if (cells.length !== down * across - 1 || cells.some((cell) => covered.has(cell))) continue;
+    for (const cell of cells) covered.add(cell);
+    const own = widths.slice(column, column + across);
+    anchor.attrs = {
+      ...anchor.attrs,
+      colspan: across,
+      rowspan: down,
+      ...(own.some((width) => width > 0) ? { colwidth: own.map((width) => width || 0) } : {}),
+    };
+  }
+  if (covered.size === 0) return;
+  for (const row of rows) row.content = (row.content ?? []).filter((cell) => !covered.has(cell));
+}
+
 function cellInline(children: Token[], options: ParseOptions, cell: DocNode, first: DocNode): void {
   const containers: DocNode[] = [cell];
   let paragraph: DocNode | null = first;
@@ -485,10 +554,18 @@ function htmlBlock(source: string, options: ParseOptions, b: Builder): void {
   const frame = /^<iframe\b([^>]*)>\s*<\/iframe>$/i.exec(html);
   const frameSrc = frame ? /\ssrc\s*=\s*["']([^"']+)["']/i.exec(frame[1]!)?.[1] : null;
   if (frameSrc && /^https:\/\//i.test(frameSrc)) {
-    const height = Number(/\sheight\s*=\s*["']?(\d+)/i.exec(frame![1]!)?.[1]);
+    // a share of the page, such as 100%, is as wide as it gets, which needs no width
+    const size = (name: string) =>
+      Number(new RegExp(`\\s${name}\\s*=\\s*["']?(\\d+)(?![\\d.%])`, 'i').exec(frame![1]!)?.[1]) || null;
+    const width = size('width');
     b.push({
       type: 'webEmbed',
-      attrs: { src: decodeEntities(frameSrc), height: Number.isFinite(height) && height > 0 ? height : null },
+      attrs: {
+        src: decodeEntities(frameSrc),
+        height: size('height'),
+        ...(width ? { width } : {}),
+        ...(/\sdata-clean\b/i.test(frame![1]!) ? { clean: true } : {}),
+      },
     });
     return;
   }
@@ -502,22 +579,41 @@ function htmlBlock(source: string, options: ParseOptions, b: Builder): void {
     b.push({ type: 'tableOfContents' });
     return;
   }
-  // column wrappers come as runs of bare tags, each one opens or closes a level
-  const layoutTags = html.match(/<div data-columns>|<div data-column>|<\/div>/gi);
-  if (layoutTags && html.replace(/<div data-columns>|<div data-column>|<\/div>/gi, '').trim() === '') {
-    const inLayout = b.stack.some((node) => node.type === 'columns');
-    if (inLayout || /<div data-columns>/i.test(html)) {
+  // column and tab wrappers come as runs of bare tags, each one opens or closes a level
+  const LAYOUT =
+    /<div data-columns>|<div data-column(?: data-width="[^"]*")?>|<div data-tabs>|<div data-tab="[^"]*">|<\/div>/gi;
+  const layoutTags = html.match(LAYOUT);
+  if (layoutTags && html.replace(LAYOUT, '').trim() === '') {
+    const inLayout = b.stack.some((node) => node.type === 'columns' || node.type === 'tabs');
+    if (inLayout || /<div data-(columns|tabs)>/i.test(html)) {
       for (const tag of layoutTags) {
-        if (/data-columns/i.test(tag)) {
-          const node: DocNode = { type: 'columns', content: [] };
+        const tab = /data-tab="([^"]*)"/i.exec(tag);
+        if (/data-columns|data-tabs/i.test(tag)) {
+          const node: DocNode = { type: /data-tabs/i.test(tag) ? 'tabs' : 'columns', content: [] };
+          b.push(node);
+          b.stack.push(node);
+        } else if (tab) {
+          if (b.top().type !== 'tabs') continue;
+          const node: DocNode = { type: 'tab', attrs: { title: decodeEntities(tab[1]!) }, content: [] };
           b.push(node);
           b.stack.push(node);
         } else if (/data-column/i.test(tag)) {
           if (b.top().type !== 'columns') continue;
-          const node: DocNode = { type: 'column', content: [] };
+          // a width that makes no sense is dropped, the column keeps an even share
+          const width = columnWidth(/data-width="([^"]*)"/i.exec(tag)?.[1]);
+          const node: DocNode =
+            width === null
+              ? { type: 'column', content: [] }
+              : { type: 'column', attrs: { width }, content: [] };
           b.push(node);
           b.stack.push(node);
-        } else if (b.top().type === 'column' || b.top().type === 'columns') b.close();
+        } else if (['column', 'columns', 'tab', 'tabs'].includes(b.top().type)) {
+          // an empty column or tab still has a line to write on
+          const top = b.top();
+          if ((top.type === 'column' || top.type === 'tab') && !top.content?.length)
+            b.push({ type: 'paragraph', content: [] });
+          b.close();
+        }
       }
       return;
     }
@@ -669,6 +765,11 @@ function inlineNodes(tokens: Token[], options: ParseOptions): DocNode[] {
     const all = [...marks, ...extra];
     out.push(all.length ? { type: 'text', text, marks: all } : { type: 'text', text });
   };
+  // a comment is on what is between its tags, a link or a date as much as words
+  const put = (node: DocNode) => {
+    const comments = marks.filter((mark) => mark.type === 'comment');
+    out.push(comments.length ? { ...node, marks: comments } : node);
+  };
   const remove = (type: string) => {
     const index = marks.map((mark) => mark.type).lastIndexOf(type);
     if (index !== -1) marks.splice(index, 1);
@@ -676,7 +777,14 @@ function inlineNodes(tokens: Token[], options: ParseOptions): DocNode[] {
   let pageTarget: { id: PageId; label: string } | null = null;
   let mention: { href: string; title: string } | null = null;
 
-  for (const token of tokens) {
+  // where the picture about to be read leads when it is clicked
+  let pictureLink: string | null = null;
+
+  for (const [index, token] of tokens.entries()) {
+    if (pictureLink && token.type === 'link_close') {
+      pictureLink = null;
+      continue;
+    }
     if (pageTarget && token.type !== 'link_close') {
       pageTarget.label += token.content;
       continue;
@@ -714,6 +822,10 @@ function inlineNodes(tokens: Token[], options: ParseOptions): DocNode[] {
           mention = { href, title: '' };
           break;
         }
+        if (tokens[index + 1]?.type === 'image' && tokens[index + 2]?.type === 'link_close') {
+          pictureLink = linkOfPicture(href, options);
+          break;
+        }
         const pageId = options.resolveLink?.(href) ?? null;
         const file = pageId ? null : (options.resolveFile?.(href) ?? null);
         if (pageId) pageTarget = { id: pageId, label: '' };
@@ -735,10 +847,10 @@ function inlineNodes(tokens: Token[], options: ParseOptions): DocNode[] {
         break;
       case 'link_close':
         if (mention) {
-          out.push({ type: 'linkMention', attrs: { href: mention.href, title: mention.title.trim() } });
+          put({ type: 'linkMention', attrs: { href: mention.href, title: mention.title.trim() } });
           mention = null;
         } else if (pageTarget) {
-          out.push({ type: 'pageLink', attrs: { id: pageTarget.id, label: pageTarget.label.trim() } });
+          put({ type: 'pageLink', attrs: { id: pageTarget.id, label: pageTarget.label.trim() } });
           pageTarget = null;
         } else remove('link');
         break;
@@ -746,15 +858,22 @@ function inlineNodes(tokens: Token[], options: ParseOptions): DocNode[] {
         add(token.content, [{ type: 'code' }]);
         break;
       case 'math_inline':
-        out.push({ type: 'inlineMath', attrs: { latex: token.content } });
+        put({ type: 'inlineMath', attrs: { latex: token.content } });
         break;
       case 'wikilink':
-        out.push(...wikiNode(token.meta as unknown as WikiLink, token.markup, options, marks));
+        for (const node of wikiNode(token.meta as unknown as WikiLink, token.markup, options, marks))
+          if (node.type === 'pageLink' || node.type === 'dateMention') put(node);
+          else out.push(node);
         break;
       case 'image': {
         const src = String(token.attrGet('src') ?? '');
         const { alt, width } = sizedAlt(token.content || String(token.attrGet('alt') ?? ''));
-        const sized = width ? { width } : {};
+        const title = String(token.attrGet('title') ?? '').trim();
+        const sized = {
+          ...(width ? { width } : {}),
+          ...(title ? { caption: title } : {}),
+          ...(pictureLink ? { link: pictureLink } : {}),
+        };
         const file = options.resolveFile?.(src) ?? null;
         if (file?.image) out.push({ type: 'image', attrs: { fileId: file.fileId, alt, ...sized } });
         else if (file) add(alt || file.name, [{ type: 'link', attrs: { href: src, fileRef: file } }]);
@@ -773,7 +892,13 @@ function inlineNodes(tokens: Token[], options: ParseOptions): DocNode[] {
         if (styled && color && styled[1] === 'span' && styled[2] === 'color')
           marks.push({ type: 'textColor', attrs: { color } });
         else if (styled && color && styled[1] === 'mark') marks.push({ type: 'highlight', attrs: { color } });
-        else if (tag === '</span>' && marks.some((mark) => mark.type === 'textColor')) remove('textColor');
+        else if (tag.startsWith('<span data-comment=')) {
+          const comment = readCommentTag(token.content.trim());
+          if (comment) {
+            const { note, ...rest } = comment;
+            marks.push(commentMark({ ...rest, body: markdownToDoc(note, options).content ?? [] }));
+          } else add(token.content);
+        } else if (tag === '</span>' && marks.some(isSpan)) remove(marks.filter(isSpan).at(-1)!.type);
         else if (tag === '<u>') marks.push({ type: 'underline' });
         else if (tag === '</u>') remove('underline');
         else if (tag === '<mark>') marks.push({ type: 'highlight' });
@@ -787,6 +912,26 @@ function inlineNodes(tokens: Token[], options: ParseOptions): DocNode[] {
     }
   }
   return dateTimes(mergeText(out));
+}
+
+// the marks written as a span, which a </span> ends
+const isSpan = (mark: DocMark) => mark.type === 'textColor' || mark.type === 'comment';
+
+// a page is found the way a plain link finds it, or by its name alone, which is how morrow writes it
+function linkOfPicture(href: string, options: ParseOptions): string {
+  const name = /^[a-z][a-z0-9+.-]*:/i.test(href) ? null : /^([^#?]+)\.(?:md|(canvas))$/i.exec(decoded(href));
+  const id =
+    options.resolveLink?.(href) ??
+    (name ? options.resolvePage?.(name[2] ? `${name[1]}.${name[2]}` : name[1]!) : null);
+  return id ? pageHref(id) : href;
+}
+
+function decoded(href: string): string {
+  try {
+    return decodeURIComponent(href);
+  } catch {
+    return href;
+  }
 }
 
 // obsidian sizes a picture in its alt text: "a cat|300", "a cat|300x200", or just "300" in an embed
@@ -856,6 +1001,7 @@ function sameMarks(a: DocMark[] = [], b: DocMark[] = []): boolean {
     a.every(
       (mark, i) =>
         mark.type === b[i]!.type &&
+        mark.attrs?.id === b[i]!.attrs?.id &&
         mark.attrs?.href === b[i]!.attrs?.href &&
         mark.attrs?.color === b[i]!.attrs?.color &&
         mark.attrs?.fileRef === b[i]!.attrs?.fileRef,
@@ -908,6 +1054,15 @@ function marksOf(node: DocNode): { marks?: DocMark[] } {
 function liftMedia(node: DocNode): DocNode[] {
   if (node.type !== 'paragraph' || !node.content) return [node];
   const children = node.content;
+  // the line's ^id goes on the first block it becomes, a picture on a line of its own keeps it that way
+  const id = node.attrs?.blockId;
+  const placeId = (blocks: DocNode[]): DocNode[] =>
+    id
+      ? blocks.map((block, index) => ({
+          ...block,
+          attrs: { ...block.attrs, blockId: index === 0 ? id : null },
+        }))
+      : blocks;
   const blank = (child: DocNode) =>
     child.type === 'hardBreak' ||
     child.type === 'softBreak' ||
@@ -916,7 +1071,7 @@ function liftMedia(node: DocNode): DocNode[] {
   // a lone link to a stored file is shown as an attachment
   const refs = new Set(meaningful.map((child) => fileRefOf(child)));
   const ref = refs.size === 1 ? [...refs][0] : undefined;
-  if (ref && meaningful.every((child) => fileRefOf(child) === ref)) return [mediaBlock(ref)];
+  if (ref && meaningful.every((child) => fileRefOf(child) === ref)) return placeId([mediaBlock(ref)]);
   if (!meaningful.some((child) => child.type === 'image' || fileRefOf(child)?.embed)) {
     return [{ ...node, content: children.map(plainFileLink) }];
   }
@@ -946,7 +1101,7 @@ function liftMedia(node: DocNode): DocNode[] {
     } else run.push(plainFileLink(child));
   }
   flush();
-  return out.length ? out : [{ ...node, content: [] }];
+  return out.length ? placeId(out) : [{ ...node, content: [] }];
 }
 
 function mediaBlock(ref: { fileId: string; name: string; image: boolean }): DocNode {
@@ -992,13 +1147,16 @@ function toCallout(quote: DocNode): DocNode {
     .trim();
   const kind = match[1]!.toLowerCase();
   const attrs: Record<string, unknown> = { tone: calloutTone(kind), kind };
+  // a background from the comment above the quote stays with the callout it becomes
+  if (blockBackground(quote)) attrs.backgroundColor = quote.attrs!.backgroundColor;
   if (title) attrs.title = title;
   if (match[3]) attrs.fold = match[3];
   // morrow keeps a callout's icon as icon:🔥 in the metadata, anything else there is kept as it was
   const meta = (match[2] ?? '').split('|').filter((part) => part.trim());
   const icon = meta.find((part) => part.startsWith('icon:'));
   if (icon && calloutIcon(icon.slice(5))) attrs.icon = calloutIcon(icon.slice(5));
-  const others = meta.filter((part) => part !== icon);
+  if (meta.includes('border')) attrs.border = true;
+  const others = meta.filter((part) => part !== icon && part !== 'border');
   if (others.length) attrs.meta = others.join('|');
   const content = body.length ? [{ ...first, content: body }, ...rest] : rest;
   return {

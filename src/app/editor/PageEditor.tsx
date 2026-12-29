@@ -5,36 +5,57 @@ import { EditorState, TextSelection } from '@tiptap/pm/state';
 import type { Node as ProseNode, Slice } from '@tiptap/pm/model';
 import { EditorContent } from '@tiptap/react';
 import katex from 'katex';
-import { lazy, Suspense, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { lazy, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { createRoot } from 'react-dom/client';
 import { docToMarkdown } from '../../core/markdown/serialize';
 import { docToHtml } from '../../core/site';
 import { displayTitle } from '../../core/model';
+import { linkedView } from '../../core/database';
+import { newId } from '../platform/files';
+import { updateDatabase } from '../components/database/data';
 import type { DocNode, PageId } from '../../core/model';
 import { findPagesByTitle, foldText, pageIdByTitle, resolveLinkTarget } from '../../core/search';
-import { ancestorsOf, isEffectivelyTrashed } from '../../core/tree';
-import { dateKey } from '../../core/daily';
-import { Bell, BellOff, BookPlus, CalendarCog, CalendarDays, Clock } from 'lucide-react';
+import { ancestorsOf, isEffectivelyTrashed, livePages } from '../../core/tree';
+import { dateKey, parseDateKey } from '../../core/daily';
+import {
+  Bell,
+  BellOff,
+  BookPlus,
+  CalendarCog,
+  CalendarDays,
+  CalendarRange,
+  CalendarX,
+  Clock,
+  Link2,
+} from 'lucide-react';
 import { MonthPickerPopover } from '../components/MonthPicker';
 import { CropDialog } from './CropDialog';
+import { ButtonBlockSettings, runButtonBlock } from './ButtonBlock';
+import { SearchPicker } from '../components/SearchPicker';
+import type { PickerOption } from '../components/SearchPicker';
+import { CODE_LANGUAGES, codeLanguageName, setCodeLanguage } from './Extras';
+import { Lightbox, picturesIn } from './Lightbox';
+import type { LightboxPicture } from './Lightbox';
 import { SyncedBlock } from './SyncedBlock';
 import { forgetSpelling, misspelledAt, ownSpelling } from './Spelling';
 import { desktop } from '../platform/desktop';
+import { usePreferences } from '../platform/preferences';
 import { Menu } from '../components/Menu';
 import type { MenuEntry } from '../components/Menu';
-import { dateLocale, t } from '../i18n';
+import { dateLocale, getLocale, t, tp } from '../i18n';
 import { addReminder, remindersFor, removeReminders } from '../reminders';
 import { toast } from '../ui';
 import { Popover } from '../components/Popover';
 import { createPage, openToday } from '../operations';
 import { navigate, openPage } from '../router';
+import { setUi } from '../ui';
 import { targetPane, usePane } from '../tabs';
-import { getSession, getState, run } from '../workspace';
+import { blockText, getSession, getState, run } from '../workspace';
 import type { BlockMenuRequest } from './BlockHandle';
 import { registerCommit, setFocusedEditor } from './commits';
 import { revealAt } from './Blocks';
-import { linkedBlockIds, pageIdFromHref } from '../../core/links';
+import { linkedBlockIds, pageHref, pageIdFromHref } from '../../core/links';
 import { openTab } from '../tabs';
 import {
   BlockMenu,
@@ -44,7 +65,9 @@ import {
   noteMouseButton,
   openHref,
   TableMenu,
+  normalizeHref,
 } from './EditorMenus';
+import { CommentLayer } from './CommentLayer';
 import { FindBar } from './FindBar';
 import { createExtensions } from './extensions';
 import { anchorSlice, isBlockAnchor } from '../../core/anchors';
@@ -175,27 +198,15 @@ function sameContent(editor: Editor, saved: DocNode): boolean {
 
 // what other apps get as plain text. words from inside one block copy as they read, more than one block
 // copies as markdown, so a list pastes as a list rather than lines with gaps between them
-// colours, highlights and underlines have no markdown of their own and are written as html tags, which
-// would show as they are in the plain text pasted into another app, so the copy leaves them out
-const HTML_MARKS = new Set(['highlight', 'textColor', 'underline']);
-function withoutHtmlMarks(node: DocNode): DocNode {
-  const marks = node.marks?.filter((mark) => !HTML_MARKS.has(mark.type));
-  const { marks: _marks, content, ...rest } = node;
-  return {
-    ...rest,
-    ...(marks?.length ? { marks } : {}),
-    ...(content ? { content: content.map(withoutHtmlMarks) } : {}),
-  };
-}
-
 function plainTextOf(slice: Slice): string {
   let node: ProseNode | Fragment = slice.content;
   while (node.childCount === 1 && !node.firstChild!.isTextblock) node = node.firstChild!;
   if (node.childCount === 1 && node.firstChild!.isTextblock) return node.firstChild!.textContent;
   const state = getState();
   return docToMarkdown(
-    { type: 'doc', content: ((slice.content.toJSON() ?? []) as DocNode[]).map(withoutHtmlMarks) },
+    { type: 'doc', content: (slice.content.toJSON() ?? []) as DocNode[] },
     {
+      plain: true,
       titleOf: (id) => (state.pages[id] ? displayTitle(state.pages[id]) : null),
       filePath: (fileId) => fileId,
     },
@@ -210,6 +221,7 @@ function dateMenuEntries(
   pickTime: () => void,
   pickDate: (() => void) | null,
   repeat: string | null = null,
+  end: { key: string | null; pick: () => void; remove: () => void } | null = null,
 ): MenuEntry[] {
   const key = dateKey(date);
   const set = remindersFor(pageId, key)[0];
@@ -243,6 +255,22 @@ function dateMenuEntries(
       onSelect: () => openToday(date),
     },
     ...(pickDate ? [{ label: t('reminders.changeDate'), icon: CalendarCog, onSelect: pickDate }] : []),
+    ...(end
+      ? [
+          {
+            label: end.key
+              ? t('reminders.changeEnd', {
+                  date:
+                    parseDateKey(end.key)?.toLocaleDateString(dateLocale(), { dateStyle: 'medium' }) ??
+                    end.key,
+                })
+              : t('reminders.addEnd'),
+            icon: CalendarRange,
+            onSelect: end.pick,
+          },
+          ...(end.key ? [{ label: t('reminders.removeEnd'), icon: CalendarX, onSelect: end.remove }] : []),
+        ]
+      : []),
     ...(hours.length || set || endOfDay > Date.now() ? [{ heading: t('reminders.remindMe') }] : []),
     ...(scheduledAt && scheduledAt.getTime() > Date.now()
       ? [
@@ -285,14 +313,14 @@ function dateMenuEntries(
   ];
 }
 
-// how the date a menu was opened on repeats, read from it in the page
-function repeatOfMention(editor: Editor, element: HTMLElement): string | null {
+// the date a menu was opened on, as it is in the page, and where
+function mentionAt(editor: Editor, element: HTMLElement): { pos: number; node: ProseNode } | null {
+  if (editor.isDestroyed || !element.isConnected) return null;
   try {
     const pos = editor.view.posAtDOM(element, 0);
     for (const at of [pos, pos - 1]) {
       const node = at >= 0 ? editor.state.doc.nodeAt(at) : null;
-      if (node?.type.name === 'dateMention')
-        return typeof node.attrs.repeat === 'string' ? node.attrs.repeat : null;
+      if (node?.type.name === 'dateMention') return { pos: at, node };
     }
   } catch {
     // no longer in the page
@@ -300,21 +328,55 @@ function repeatOfMention(editor: Editor, element: HTMLElement): string | null {
   return null;
 }
 
-// a date written in the page moves to another day, its time of day kept
+// how the date a menu was opened on repeats, read from it in the page
+function repeatOfMention(editor: Editor, element: HTMLElement): string | null {
+  const repeat = mentionAt(editor, element)?.node.attrs.repeat;
+  return typeof repeat === 'string' ? repeat : null;
+}
+
+function endOfMention(editor: Editor, element: HTMLElement): string | null {
+  const end = mentionAt(editor, element)?.node.attrs.end;
+  return typeof end === 'string' ? end : null;
+}
+
+// a date written in the page moves to another day, its time of day kept. one that runs until a later day
+// keeps running as long
 function moveDateMention(editor: Editor, element: HTMLElement, key: string): void {
-  if (editor.isDestroyed || !element.isConnected) return;
-  let pos: number;
-  try {
-    pos = editor.view.posAtDOM(element, 0);
-  } catch {
-    return;
+  const found = mentionAt(editor, element);
+  if (!found) return;
+  const { date, end } = found.node.attrs as { date: string; end: string | null };
+  const from = parseDateKey(date);
+  const to = parseDateKey(key);
+  let movedEnd = end;
+  if (end && from && to) {
+    const until = parseDateKey(end)!;
+    movedEnd = dateKey(
+      new Date(
+        to.getFullYear(),
+        to.getMonth(),
+        to.getDate() + Math.round((until.getTime() - from.getTime()) / 86_400_000),
+      ),
+    );
   }
-  for (const at of [pos, pos - 1]) {
-    const node = at >= 0 ? editor.state.doc.nodeAt(at) : null;
-    if (node?.type.name !== 'dateMention') continue;
-    editor.view.dispatch(editor.state.tr.setNodeMarkup(at, undefined, { ...node.attrs, date: key }));
-    return;
-  }
+  editor.view.dispatch(
+    editor.state.tr.setNodeMarkup(found.pos, undefined, { ...found.node.attrs, date: key, end: movedEnd }),
+  );
+}
+
+// the day a date in the page runs until, or none. a day before it starts makes that day the start
+function setMentionEnd(editor: Editor, element: HTMLElement, key: string | null): void {
+  const found = mentionAt(editor, element);
+  if (!found) return;
+  const start = String(found.node.attrs.date);
+  const attrs =
+    key === null || key === start
+      ? { end: null, endTime: null }
+      : key < start
+        ? { date: key, end: start }
+        : { end: key };
+  editor.view.dispatch(
+    editor.state.tr.setNodeMarkup(found.pos, undefined, { ...found.node.attrs, ...attrs }),
+  );
 }
 
 // a reminder at a time of your own, typed or picked, on the date's day
@@ -398,27 +460,54 @@ export function opensAtPlace(editor: Editor): boolean {
 
 // scrolls a block to the middle of the page and keeps it there for a moment, as pictures and embeds above it
 // load and push it down. scrolling, a click or a key lets go at once
-function holdInView(dom: HTMLElement): void {
-  const scroller = dom.closest<HTMLElement>('.page-scroll') ?? document.scrollingElement;
+// the block is looked up again each time, as a page that has just opened draws its blocks again once its
+// content comes in, and the first ones are thrown away
+function holdInView(locate: () => HTMLElement | null, onShown?: (dom: HTMLElement) => void): void {
+  let scroller: Element | null = null;
+  let shown: HTMLElement | null = null;
   let frames = 0;
+  let waiting = 0;
   let stopped = false;
   const stop = () => {
     stopped = true;
     for (const type of ['wheel', 'pointerdown', 'keydown', 'touchstart'])
       scroller?.removeEventListener(type, stop);
   };
-  for (const type of ['wheel', 'pointerdown', 'keydown', 'touchstart'])
-    scroller?.addEventListener(type, stop, { passive: true, once: true });
   let last = Number.NaN;
   const step = () => {
-    if (stopped || !dom.isConnected) return stop();
+    if (stopped) return;
+    const dom = locate();
+    // a page opened from a link is made before it is put on screen, so its block waits to be there
+    if (!dom?.isConnected) {
+      if (++waiting < 90) requestAnimationFrame(step);
+      else stop();
+      return;
+    }
+    if (!scroller) {
+      scroller = dom.closest<HTMLElement>('.page-scroll') ?? document.scrollingElement;
+      for (const type of ['wheel', 'pointerdown', 'keydown', 'touchstart'])
+        scroller?.addEventListener(type, stop, { passive: true, once: true });
+    }
+    if (dom !== shown) {
+      shown = dom;
+      last = Number.NaN;
+      onShown?.(dom);
+    }
     const top = dom.getBoundingClientRect().top;
-    if (Math.abs(top - last) > 1) dom.scrollIntoView({ block: 'center' });
+    // the first time, and again whenever pictures above it push it down
+    if (Number.isNaN(last) || Math.abs(top - last) > 1) dom.scrollIntoView({ block: 'center' });
     last = dom.getBoundingClientRect().top;
     if (++frames < 90) requestAnimationFrame(step);
     else stop();
   };
   step();
+}
+
+// a web address typed into the list of pages is a link itself
+function typedLink(query: string): PickerOption | null {
+  if (!/^(https?:\/\/|mailto:)\S|^[^\s/]+\.[a-z]{2,}(\/\S*)?$/i.test(query)) return null;
+  const href = normalizeHref(query);
+  return href ? { value: href, label: href, icon: Link2 } : null;
 }
 
 export function PageEditor({ pageId, doc, editable, find, anchor, onExitTop, onDirty, onReady }: Props) {
@@ -442,7 +531,31 @@ export function PageEditor({ pageId, doc, editable, find, anchor, onExitTop, onD
   } | null>(null);
   const [timePicker, setTimePicker] = useState<{ date: Date; anchor: HTMLElement } | null>(null);
   const [datePicker, setDatePicker] = useState<{ date: Date; anchor: HTMLElement } | null>(null);
+  const [endPicker, setEndPicker] = useState<{ date: Date; anchor: HTMLElement } | null>(null);
   const [cropping, setCropping] = useState<number | null>(null);
+  const [viewing, setViewing] = useState<{ pictures: LightboxPicture[]; start: number } | null>(null);
+  // how many words and characters are selected, shown in the corner while there are some
+  const [selected, setSelected] = useState<{ words: number; characters: number } | null>(null);
+  const countsSelection = usePreferences().selectionCount;
+  // /linked view asks which database to show a view of
+  const [pictureLink, setPictureLink] = useState<{ pos: number; rect: DOMRect } | null>(null);
+  const linkablePages = useMemo(
+    () =>
+      pictureLink
+        ? livePages(getState().pages)
+            .map((page) => ({ value: pageHref(page.id), label: displayTitle(page) }))
+            .sort((a, b) => a.label.localeCompare(b.label))
+        : [],
+    [pictureLink],
+  );
+  const [databasePicker, setDatabasePicker] = useState<{ pos: number; rect: DOMRect } | null>(null);
+  const [languagePicker, setLanguagePicker] = useState<{
+    pos: number;
+    anchor: HTMLElement;
+    language: string;
+  } | null>(null);
+  // a button block's gear opens its steps beside it
+  const [buttonSettings, setButtonSettings] = useState<{ pos: number; anchor: HTMLElement } | null>(null);
   const [spellMenu, setSpellMenu] = useState<{
     word: string;
     from: number;
@@ -550,6 +663,7 @@ export function PageEditor({ pageId, doc, editable, find, anchor, onExitTop, onD
         ...createExtensions({
           getTitle: titleOf,
           getIcon: (id) => getState().pages[id]?.icon ?? null,
+          getBlockText: blockText,
           subscribe: (listener) => getSession().subscribe(listener),
           open: (id, target) => openPage(id, null, target),
           findPages: (query) =>
@@ -580,6 +694,10 @@ export function PageEditor({ pageId, doc, editable, find, anchor, onExitTop, onD
           mountEmbed: (id, element, canEdit, anchor, setAnchor) =>
             mountEmbed(id, pageId, element, canEdit, anchor, setAnchor),
           createChild: (kind) => createPage({ parentId: pageId, kind, open: false }),
+          openChild: (id) => {
+            setUi({ focusTitle: id });
+            openPage(id);
+          },
           openDate: (date) => openToday(date),
           dateMenu: (date, anchor, time) => setDateMenu({ date, anchor, time }),
           onBlockMenu: setBlockMenu,
@@ -732,30 +850,87 @@ export function PageEditor({ pageId, doc, editable, find, anchor, onExitTop, onD
     openedAtPlace.add(editor);
     let target: number | null = null;
     const fileId = anchor.startsWith('file:') ? anchor.slice(5) : null;
+    // task:n opens at the page's nth checklist item, from Tasks and the tasks calendar
+    const taskIndex = /^task:(\d+)$/.exec(anchor)?.[1];
+    // date:yyyy-mm-dd opens at the line with that date, from a reminder set on it
+    const dateAt = /^date:(\d{4}-\d{2}-\d{2})$/.exec(anchor)?.[1];
+    const hasDate = (node: ProseNode): boolean => {
+      let found = false;
+      node.descendants((child) => {
+        if (child.type.name === 'dateMention' && child.attrs.date === dateAt) found = true;
+        return !found;
+      });
+      return found;
+    };
+    let tasksSeen = 0;
     const usesFile = (node: ProseNode): boolean =>
       ['image', 'fileAttachment'].includes(node.type.name) && node.attrs.fileId === fileId;
     editor.state.doc.descendants((node, pos) => {
       if (target !== null) return false;
-      const hit = fileId
-        ? usesFile(node)
-        : isBlockAnchor(anchor)
-          ? node.attrs.blockId === anchor.slice(1)
-          : node.type.name === 'heading' && foldText(node.textContent.trim()) === foldText(anchor.trim());
+      const hit = taskIndex
+        ? node.type.name === 'taskItem' && tasksSeen++ === Number(taskIndex)
+        : dateAt
+          ? node.isTextblock && hasDate(node)
+          : fileId
+            ? usesFile(node)
+            : isBlockAnchor(anchor)
+              ? node.attrs.blockId === anchor.slice(1)
+              : node.type.name === 'heading' && foldText(node.textContent.trim()) === foldText(anchor.trim());
       if (hit) target = pos;
       return !hit;
     });
-    const dom = target === null ? null : editor.view.nodeDOM(target);
-    if (dom instanceof HTMLElement) {
-      holdInView(dom);
-      // an animation, not a class, so the editor never sees its own content change
-      const glow = getComputedStyle(document.documentElement).getPropertyValue('--accent-soft').trim();
-      dom.animate([{ backgroundColor: glow }, { backgroundColor: 'transparent' }], {
-        duration: 1800,
-        easing: 'ease-out',
-      });
-    }
+    const at = target as number | null;
+    if (at !== null)
+      holdInView(
+        () => {
+          if (editor.isDestroyed) return null;
+          const dom = editor.view.nodeDOM(at);
+          return dom instanceof HTMLElement ? dom : null;
+        },
+        (dom) => {
+          // an animation, not a class, so the editor never sees its own content change
+          const colours = getComputedStyle(document.documentElement);
+          const glow = colours.getPropertyValue('--accent-soft').trim();
+          const accent = colours.getPropertyValue('--accent').trim();
+          // a picture covers what is behind it, so the glow goes around it
+          const picture = dom.querySelector('.image-frame');
+          (picture ?? dom).animate(
+            picture
+              ? [{ outline: `4px solid ${accent}` }, { outline: '4px solid transparent' }]
+              : [{ backgroundColor: glow }, { backgroundColor: 'transparent' }],
+            { duration: 1800, easing: 'ease-out' },
+          );
+        },
+      );
     navigate({ name: 'page', id: pageId, find: null }, { replace: true, pane });
   }, [editor, anchor, pageId, pane]);
+
+  useEffect(() => {
+    if (!editor || !countsSelection) return;
+    let frame = 0;
+    const count = () => {
+      cancelAnimationFrame(frame);
+      frame = requestAnimationFrame(() => {
+        if (editor.isDestroyed) return;
+        const { doc, selection } = editor.state;
+        // picked blocks and cells can be in several places
+        const text = selection.empty
+          ? ''
+          : selection.ranges.map(({ $from, $to }) => doc.textBetween($from.pos, $to.pos, ' ', ' ')).join(' ');
+        const words = text.split(/\s+/).filter(Boolean).length;
+        setSelected(
+          words > 0 && editor.isFocused ? { words, characters: text.replace(/\s/g, '').length } : null,
+        );
+      });
+    };
+    editor.on('selectionUpdate', count);
+    editor.on('blur', count);
+    return () => {
+      cancelAnimationFrame(frame);
+      editor.off('selectionUpdate', count);
+      editor.off('blur', count);
+    };
+  }, [editor, countsSelection]);
 
   // a picture's menu asks for it to be cropped
   useEffect(() => {
@@ -763,8 +938,52 @@ export function PageEditor({ pageId, doc, editable, find, anchor, onExitTop, onD
     const dom = editor.view.dom;
     const crop = (event: Event) => setCropping((event as CustomEvent<number>).detail);
     dom.addEventListener('morrow:crop', crop);
-    return () => dom.removeEventListener('morrow:crop', crop);
-  }, [editor]);
+    // a picture double clicked opens over the window, with the page's other pictures to go through
+    const view = (event: Event) => {
+      const { pictures, elements } = picturesIn(dom);
+      const start = elements.indexOf((event as CustomEvent<HTMLElement>).detail);
+      if (start >= 0) setViewing({ pictures, start });
+    };
+    dom.addEventListener('morrow:lightbox', view);
+    // a code block's language button opens the list of languages
+    const language = (event: Event) =>
+      setLanguagePicker(
+        (event as CustomEvent<{ pos: number; anchor: HTMLElement; language: string }>).detail,
+      );
+    dom.addEventListener('morrow:code-language', language);
+    const linked = (event: Event) =>
+      setDatabasePicker((event as CustomEvent<{ pos: number; rect: DOMRect }>).detail);
+    dom.addEventListener('morrow:linked-view', linked);
+    // a picture's menu asks for what it links to, and a click on a linked one opens it
+    const pictureLink = (event: Event) =>
+      setPictureLink((event as CustomEvent<{ pos: number; rect: DOMRect }>).detail);
+    dom.addEventListener('morrow:picture-link', pictureLink);
+    const openPicture = (event: Event) => {
+      const { link, event: click } = (event as CustomEvent<{ link: string; event: MouseEvent }>).detail;
+      const page = pageIdFromHref(link);
+      if (page && (click.ctrlKey || click.metaKey))
+        openTab(`#/page/${encodeURIComponent(page)}`, { background: !click.shiftKey });
+      else openHref(link);
+    };
+    dom.addEventListener('morrow:picture-open', openPicture);
+    // a button block is run, or its steps opened, by the page it is on
+    const runButton = (event: Event) =>
+      runButtonBlock(editor, pageId, (event as CustomEvent<{ pos: number }>).detail.pos);
+    dom.addEventListener('morrow:button-run', runButton);
+    const editButton = (event: Event) =>
+      setButtonSettings((event as CustomEvent<{ pos: number; anchor: HTMLElement }>).detail);
+    dom.addEventListener('morrow:button-edit', editButton);
+    return () => {
+      dom.removeEventListener('morrow:button-run', runButton);
+      dom.removeEventListener('morrow:button-edit', editButton);
+      dom.removeEventListener('morrow:linked-view', linked);
+      dom.removeEventListener('morrow:picture-link', pictureLink);
+      dom.removeEventListener('morrow:picture-open', openPicture);
+      dom.removeEventListener('morrow:crop', crop);
+      dom.removeEventListener('morrow:lightbox', view);
+      dom.removeEventListener('morrow:code-language', language);
+    };
+  }, [editor, pageId]);
 
   // ctrl or cmd f from anywhere on the page opens the find bar, in the side of a split being used
   useEffect(() => {
@@ -797,6 +1016,7 @@ export function PageEditor({ pageId, doc, editable, find, anchor, onExitTop, onD
           <TableMenu editor={editor} />
         </>
       )}
+      <CommentLayer editor={editor} pageId={pageId} editable={editable} />
       {dateMenu && (
         <Menu
           anchor={dateMenu.anchor}
@@ -809,10 +1029,110 @@ export function PageEditor({ pageId, doc, editable, find, anchor, onExitTop, onD
             () => setTimePicker(dateMenu),
             editable ? () => setDatePicker(dateMenu) : null,
             repeatOfMention(editor, dateMenu.anchor),
+            editable
+              ? {
+                  key: endOfMention(editor, dateMenu.anchor),
+                  pick: () => setEndPicker(dateMenu),
+                  remove: () => setMentionEnd(editor, dateMenu.anchor, null),
+                }
+              : null,
           )}
         />
       )}
       {cropping !== null && <CropDialog editor={editor} pos={cropping} onClose={() => setCropping(null)} />}
+      {selected && countsSelection && (
+        <div className="selection-count" role="status">
+          {tp('editor.selectedWords', selected.words, { count: selected.words.toLocaleString(getLocale()) })}
+          {' · '}
+          {tp('editor.selectedCharacters', selected.characters, {
+            count: selected.characters.toLocaleString(getLocale()),
+          })}
+        </div>
+      )}
+      {buttonSettings && editable && (
+        <ButtonBlockSettings
+          editor={editor}
+          pageId={pageId}
+          pos={buttonSettings.pos}
+          anchor={buttonSettings.anchor}
+          onClose={() => setButtonSettings(null)}
+        />
+      )}
+      {languagePicker && (
+        <SearchPicker
+          anchor={languagePicker.anchor}
+          label={t('editor.codeLanguage')}
+          placeholder={t('editor.findLanguage')}
+          value={languagePicker.language}
+          options={[
+            { value: '', label: t('editor.plainText') },
+            ...CODE_LANGUAGES.map((language) => ({
+              value: language,
+              label: codeLanguageName(language),
+            })).sort((a, b) => a.label.localeCompare(b.label)),
+          ]}
+          onPick={(language) => setCodeLanguage(editor.view, languagePicker.pos, language)}
+          onClose={() => setLanguagePicker(null)}
+        />
+      )}
+      {databasePicker && editor && (
+        <SearchPicker
+          anchor={databasePicker.rect}
+          label={t('editor.linkedViewOf')}
+          placeholder={t('editor.findDatabase')}
+          value=""
+          options={Object.values(getState().pages)
+            .filter(
+              (page) =>
+                page.database &&
+                !page.encrypted &&
+                page.id !== pageId &&
+                !isEffectivelyTrashed(getState().pages, page.id),
+            )
+            .map((page) => ({ value: page.id, label: displayTitle(page) }))
+            .sort((a, b) => a.label.localeCompare(b.label))}
+          onPick={(id) => {
+            const target = getState().pages[id];
+            const host = getState().pages[pageId];
+            if (!target?.database) return;
+            const view = linkedView(target.database, host ? displayTitle(host) : '', newId);
+            if (!updateDatabase(id, (current) => ({ ...current, views: [...current.views, view] }))) return;
+            editor
+              .chain()
+              .focus()
+              .insertContentAt(databasePicker.pos, [
+                {
+                  type: 'pageLink',
+                  attrs: { id, label: displayTitle(target), embed: true, anchor: view.name },
+                },
+                { type: 'text', text: ' ' },
+              ])
+              .run();
+          }}
+          onClose={() => setDatabasePicker(null)}
+        />
+      )}
+      {pictureLink && (
+        <SearchPicker
+          anchor={pictureLink.rect}
+          label={t('editor.addLink')}
+          placeholder={t('editor.pictureLinkHint')}
+          value={String(editor.state.doc.nodeAt(pictureLink.pos)?.attrs.link ?? '')}
+          options={linkablePages}
+          typed={typedLink}
+          onPick={(link) => {
+            const node = editor.state.doc.nodeAt(pictureLink.pos);
+            if (node?.type.name === 'image')
+              editor.view.dispatch(
+                editor.state.tr.setNodeMarkup(pictureLink.pos, undefined, { ...node.attrs, link }),
+              );
+          }}
+          onClose={() => setPictureLink(null)}
+        />
+      )}
+      {viewing && (
+        <Lightbox pictures={viewing.pictures} start={viewing.start} onClose={() => setViewing(null)} />
+      )}
       {spellMenu && (
         <Menu
           anchor={spellMenu.rect}
@@ -848,6 +1168,15 @@ export function PageEditor({ pageId, doc, editable, find, anchor, onExitTop, onD
           label={t('reminders.changeDate')}
           onPick={(key) => moveDateMention(editor, datePicker.anchor, key)}
           onClose={() => setDatePicker(null)}
+        />
+      )}
+      {endPicker && (
+        <MonthPickerPopover
+          anchor={endPicker.anchor}
+          selected={endOfMention(editor, endPicker.anchor) ?? dateKey(endPicker.date)}
+          label={t('reminders.endDate')}
+          onPick={(key) => setMentionEnd(editor, endPicker.anchor, key)}
+          onClose={() => setEndPicker(null)}
         />
       )}
       {timePicker && (

@@ -336,8 +336,55 @@ pub async fn capture<R: Runtime>(
     crop_png(&png, area, viewport_width)
 }
 
+// home and end never reach the page on windows, the web view takes them as keys of its own before the page
+// sees them. they are caught here as they go down and handed to the page, which moves the cursor itself
 #[cfg(windows)]
-pub fn setup_webview<R: Runtime>(_window: &WebviewWindow<R>) {}
+pub fn setup_webview<R: Runtime>(window: &WebviewWindow<R>) {
+    use tauri::Emitter;
+    use webview2_com::AcceleratorKeyPressedEventHandler;
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN, COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN,
+    };
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        GetKeyState, VK_CONTROL, VK_END, VK_HOME, VK_MENU, VK_SHIFT,
+    };
+    let target = window.clone();
+    let _ = window.with_webview(move |webview| {
+        let controller = webview.controller();
+        let handler = AcceleratorKeyPressedEventHandler::create(Box::new(move |_, args| {
+            let Some(args) = args else {
+                return Ok(());
+            };
+            let mut kind = COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN;
+            let mut key = 0u32;
+            unsafe {
+                args.KeyEventKind(&mut kind)?;
+                args.VirtualKey(&mut key)?;
+            }
+            let down = kind == COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN
+                || kind == COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN;
+            let held = |code: u16| unsafe { GetKeyState(code as i32) } < 0;
+            if key != VK_HOME.0 as u32 && key != VK_END.0 as u32 || held(VK_MENU.0) {
+                return Ok(());
+            }
+            unsafe { args.SetHandled(true)? };
+            if down {
+                let _ = target.emit_to(
+                    target.label(),
+                    "morrow:line-key",
+                    serde_json::json!({
+                        "key": if key == VK_HOME.0 as u32 { "Home" } else { "End" },
+                        "shift": held(VK_SHIFT.0),
+                        "ctrl": held(VK_CONTROL.0),
+                    }),
+                );
+            }
+            Ok(())
+        }));
+        let mut token = Default::default();
+        let _ = unsafe { controller.add_AcceleratorKeyPressed(&handler, &mut token) };
+    });
+}
 
 // webview2 checks spelling only in the language windows shows itself in. the electron app checked the
 // first three of the languages windows is set up for, so writing in english, spanish and portuguese at
@@ -426,48 +473,63 @@ fn windows_languages() -> Vec<String> {
 
 #[cfg(windows)]
 pub async fn print_to_pdf<R: Runtime>(window: &WebviewWindow<R>, path: &Path) -> Res<()> {
-    use webview2_com::Microsoft::Web::WebView2::Win32::{
-        ICoreWebView2Environment6, ICoreWebView2_7,
-    };
-    use webview2_com::PrintToPdfCompletedHandler;
-    use windows_core::{Interface, HSTRING};
-    let target = HSTRING::from(path.as_os_str());
-    let (done, receive) = once::<Res<()>>();
+    use base64::Engine;
+    use webview2_com::CallDevToolsProtocolMethodCompletedHandler;
+    use windows_core::HSTRING;
+    // chromium's own printing, which also writes the page's headings as the pdf's bookmarks. a4 in inches,
+    // with the same margins as before, and backgrounds such as table headers
+    let params = serde_json::json!({
+        "paperWidth": 8.27,
+        "paperHeight": 11.69,
+        "marginTop": 0.6,
+        "marginBottom": 0.6,
+        "marginLeft": 0.6,
+        "marginRight": 0.6,
+        "printBackground": true,
+        "displayHeaderFooter": false,
+        "generateDocumentOutline": true,
+        "generateTaggedPDF": true,
+    })
+    .to_string();
+    let (done, receive) = once::<Res<String>>();
     window
         .with_webview(move |webview| {
             let result = (|| -> windows_core::Result<()> {
-                let controller = webview.controller();
-                let core = unsafe { controller.CoreWebView2()? }.cast::<ICoreWebView2_7>()?;
-                let environment = webview.environment().cast::<ICoreWebView2Environment6>()?;
-                let settings = unsafe { environment.CreatePrintSettings()? };
-                unsafe {
-                    // a4 in inches, with the same margins as before, and backgrounds such as table headers
-                    settings.SetPageWidth(8.27)?;
-                    settings.SetPageHeight(11.69)?;
-                    settings.SetMarginTop(0.6)?;
-                    settings.SetMarginBottom(0.6)?;
-                    settings.SetMarginLeft(0.6)?;
-                    settings.SetMarginRight(0.6)?;
-                    settings.SetShouldPrintBackgrounds(true)?;
-                    settings.SetShouldPrintHeaderAndFooter(false)?;
-                }
+                let core = unsafe { webview.controller().CoreWebView2()? };
                 let finished = done.clone();
-                let handler = PrintToPdfCompletedHandler::create(Box::new(move |result, ok| {
-                    finished(match (result, ok) {
-                        (Ok(()), true) => Ok(()),
-                        (Err(error), _) => Err(error.message().to_string()),
-                        _ => Err("The PDF could not be saved.".into()),
-                    });
-                    Ok(())
-                }));
-                unsafe { core.PrintToPdf(&target, &settings, &handler) }
+                let handler = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(
+                    move |result, json| {
+                        finished(
+                            result
+                                .map(|()| json)
+                                .map_err(|error| error.message().to_string()),
+                        );
+                        Ok(())
+                    },
+                ));
+                unsafe {
+                    core.CallDevToolsProtocolMethod(
+                        &HSTRING::from("Page.printToPDF"),
+                        &HSTRING::from(params.as_str()),
+                        &handler,
+                    )
+                }
             })();
             if let Err(error) = result {
                 done(Err(error.message().to_string()));
             }
         })
         .map_err(|error| error.to_string())?;
-    receive.await.map_err(|error| error.to_string())?
+    let json = receive.await.map_err(|error| error.to_string())??;
+    let reply: serde_json::Value =
+        serde_json::from_str(&json).map_err(|error| error.to_string())?;
+    let data = reply["data"]
+        .as_str()
+        .ok_or_else(|| "The PDF could not be saved.".to_string())?;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(data)
+        .map_err(|error| error.to_string())?;
+    std::fs::write(path, bytes).map_err(|error| error.to_string())
 }
 
 #[cfg(windows)]

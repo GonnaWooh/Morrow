@@ -3,10 +3,13 @@ import { TextSelection } from '@tiptap/pm/state';
 import {
   ArchiveRestore,
   ArrowUpRight,
+  BookPlus,
   Columns2,
   FileWarning,
   Image as ImageIcon,
   ListPlus,
+  Text,
+  TableOfContents,
   RotateCcw,
   Smile,
   Trash2,
@@ -24,12 +27,13 @@ import {
   useRef,
   useState,
 } from 'react';
+import { createPortal } from 'react-dom';
 import { docToPlainText, findUnknownTypes, isDocEmpty } from '../../core/doc';
 import { backlinksTo, unlinkedMentions } from '../../core/links';
 import { displayTitle, emptyDoc } from '../../core/model';
 import type { DocNode, PageId, PageMeta } from '../../core/model';
 import { childrenOf, isEffectivelyTrashed } from '../../core/tree';
-import { findTemplatesPage, listTemplates } from '../../core/templates';
+import { findTemplatesPage, listTemplates, templateDatabase } from '../../core/templates';
 import { RepeatBar } from './RepeatBar';
 import { findDatabaseOf } from '../../core/database';
 import { basename, conflictOriginal, stripExtension } from '../../core/vault/paths';
@@ -40,6 +44,8 @@ import { DailyNav, MadeThisDay } from './DailyNav';
 import { Emoji } from './Emoji';
 import { LockedPage } from './EncryptDialog';
 import { PageProperties } from './PageProperties';
+import { updateDatabase } from './database/data';
+import { DatabaseDescription } from './database/DatabaseDescription';
 import { PageTags } from './TagsView';
 import { applyTemplateTo, deleteForever, restorePage, setArchived, trashPage } from '../operations';
 import { outlineShown, usePreferences } from '../platform/preferences';
@@ -48,7 +54,9 @@ import { readingPlace, rememberPlace } from '../readingPlace';
 import { navigate, openPage, routeHash } from '../router';
 import { openSide, usePane } from '../tabs';
 import { getUi, openDialog, setUi, useUi } from '../ui';
-import { getSession, run, useWorkspace } from '../workspace';
+import { getSession, getState, run, useWorkspace } from '../workspace';
+import { desktop } from '../platform/desktop';
+import { forgetSpelling, misspelledIn, ownSpelling, subscribeSpelling } from '../editor/Spelling';
 import { Menu } from './Menu';
 import type { MenuEntry } from './Menu';
 import { getLocale, t } from '../i18n';
@@ -136,6 +144,7 @@ export function PageView({ id, find, anchor }: { id: PageId; find: string | null
   const [coverPicker, setCoverPicker] = useState<HTMLElement | null>(null);
   // the page whose header asked for a first property, so the request does not follow to another page
   const [addingFor, setAddingFor] = useState<PageId | null>(null);
+  const [describing, setDescribing] = useState<PageId | null>(null);
   // a database with text of its own keeps showing it above its views, even once that text is cleared
   const [databaseTextFor, setDatabaseTextFor] = useState<PageId | null>(null);
   const titleRef = useRef<HTMLTextAreaElement>(null);
@@ -144,7 +153,7 @@ export function PageView({ id, find, anchor }: { id: PageId; find: string | null
   const focusWhenReady = useRef(false);
   const scrollRef = useRef<HTMLDivElement>(null);
   const pane = usePane();
-  const placeKey = pane === 'side' ? `${id}@side` : id;
+  const placeKey = pane === 'main' ? id : `${id}@${pane}`;
   // the place is only written down once it has been put back, the empty page loading first is not it
   const placed = useRef(false);
   const prefs = usePreferences();
@@ -176,6 +185,8 @@ export function PageView({ id, find, anchor }: { id: PageId; find: string | null
   const trashed = isEffectivelyTrashed(state.pages, id);
   const unreadable = getSession().unreadable.has(id);
   const isTemplate = page.parentId !== null && page.parentId === findTemplatesPage(state)?.id;
+  const templateFor = isTemplate ? templateDatabase(state, page) : null;
+  const templateDatabasePage = templateFor ? state.pages[templateFor] : null;
   const doc = state.docs[id] ?? EMPTY_DOC;
 
   const menu = (): MenuEntry[] => {
@@ -200,6 +211,15 @@ export function PageView({ id, find, anchor }: { id: PageId; find: string | null
 
   const database = findDatabaseOf(state, page);
   // rows and pages that already show properties add more from that list instead
+  const canDescribe =
+    page.kind === 'database' &&
+    !unreadable &&
+    !reading &&
+    describing !== id &&
+    (!page.database?.description || page.database.hideDescription === true);
+  const hasSide =
+    !!database?.database?.layout &&
+    database.database.properties.some((prop) => database.database!.layout![prop.id] === 'side');
   const canAddProperty =
     page.kind === 'page' &&
     !database &&
@@ -278,7 +298,7 @@ export function PageView({ id, find, anchor }: { id: PageId; find: string | null
         {page.kind !== 'database' && !unreadable && outlineShown(prefs, page.id) && <Outline doc={doc} />}
         <CoverBanner page={page} editable={!trashed && !reading} />
         <article
-          className={`page font-${prefs.font} width-${prefs.pageWidths[page.id] ?? prefs.width}${page.cover ? ' has-cover' : ''}`}
+          className={`page font-${prefs.font} width-${prefs.pageWidths[page.id] ?? prefs.width}${page.cover ? ' has-cover' : ''}${hasSide && !unreadable ? ' has-side' : ''}`}
         >
           {!trashed && <ConflictBanner id={id} />}
           {page.icon && (
@@ -294,7 +314,7 @@ export function PageView({ id, find, anchor }: { id: PageId; find: string | null
               </button>
             </div>
           )}
-          {!trashed && (!page.icon || !page.cover || canAddProperty) && (
+          {!trashed && (!page.icon || !page.cover || canAddProperty || canDescribe) && (
             <div className="page-header-actions">
               {!page.icon && (
                 <button
@@ -312,6 +332,19 @@ export function PageView({ id, find, anchor }: { id: PageId; find: string | null
                   onClick={(event) => setCoverPicker(event.currentTarget)}
                 >
                   <ImageIcon size={14} /> {t('page.addCover')}
+                </button>
+              )}
+              {canDescribe && (
+                <button
+                  type="button"
+                  className="add-icon"
+                  onClick={() => {
+                    if (!page.database?.description) return setDescribing(id);
+                    updateDatabase(id, ({ hideDescription: _old, ...rest }) => rest);
+                  }}
+                >
+                  <Text size={14} />{' '}
+                  {t(page.database?.description ? 'database.showDescription' : 'database.addDescription')}
                 </button>
               )}
               {canAddProperty && (
@@ -338,6 +371,15 @@ export function PageView({ id, find, anchor }: { id: PageId; find: string | null
               }}
             />
           </h1>
+          {page.kind === 'database' && page.database && !unreadable && (
+            <DatabaseDescription
+              key={id}
+              page={page}
+              editable={!trashed && !reading}
+              adding={describing === id}
+              onDone={() => setDescribing(null)}
+            />
+          )}
           {page.kind !== 'database' && (
             <PageTags page={page} editable={!trashed && !unreadable && !reading} />
           )}
@@ -346,6 +388,11 @@ export function PageView({ id, find, anchor }: { id: PageId; find: string | null
             <PageProperties
               page={page}
               database={database?.database ? { id: database.id, database: database.database } : null}
+              template={
+                templateDatabasePage?.database
+                  ? { name: displayTitle(templateDatabasePage), database: templateDatabasePage.database }
+                  : null
+              }
               editable={!trashed && !reading}
               adding={addingFor === id}
               onAdded={() => setAddingFor(null)}
@@ -558,43 +605,137 @@ function TitleField({
     if (getUi().focusTitle === page.id) setUi({ focusTitle: null });
   }, [ui.focusTitle, page.id, inputRef]);
 
+  // on windows morrow checks spelling itself in every language picked, which the web view does only in the
+  // body. the title's text is drawn again behind it, clear but for a red line under each word none knows
+  const [, setChecked] = useState(0);
+  useEffect(() => subscribeSpelling(() => setChecked((count) => count + 1)), []);
+  usePreferences();
+  const own = ownSpelling();
+  const wrong = own && !readOnly ? misspelledIn(page.title) : [];
+  const [spellMenu, setSpellMenu] = useState<{
+    word: string;
+    from: number;
+    to: number;
+    rect: DOMRect;
+    suggestions: string[] | null;
+  } | null>(null);
+  const mirrorRef = useRef<HTMLDivElement>(null);
+  const pieces: React.ReactNode[] = [];
+  let at = 0;
+  for (const item of wrong) {
+    pieces.push(page.title.slice(at, item.from));
+    pieces.push(
+      <span key={item.from} className="spell-error" data-from={item.from}>
+        {page.title.slice(item.from, item.to)}
+      </span>,
+    );
+    at = item.to;
+  }
+  pieces.push(page.title.slice(at));
+
   return (
-    <textarea
-      ref={inputRef}
-      className="page-title"
-      // a title in arabic or hebrew reads from the right, like the page under it
-      dir="auto"
-      rows={1}
-      placeholder={t('page.untitled')}
-      aria-label={t('page.titleAria')}
-      value={page.title}
-      readOnly={readOnly}
-      spellCheck
-      onChange={(event) =>
-        run({ type: 'page.rename', id: page.id, title: event.target.value, now: Date.now() })
-      }
-      onKeyDown={(event) => {
-        const target = event.currentTarget;
-        const atEnd =
-          target.selectionStart === target.value.length && target.selectionEnd === target.value.length;
-        if (event.key === 'ArrowDown' && atEnd) {
+    <div className="page-title-wrap">
+      {wrong.length > 0 && (
+        <div ref={mirrorRef} className="page-title page-title-spelling" dir="auto" aria-hidden="true">
+          {pieces}
+        </div>
+      )}
+      <textarea
+        ref={inputRef}
+        className="page-title"
+        // a title in arabic or hebrew reads from the right, like the page under it
+        dir="auto"
+        rows={1}
+        placeholder={t('page.untitled')}
+        aria-label={t('page.titleAria')}
+        value={page.title}
+        readOnly={readOnly}
+        // the web view's own check stays off where morrow checks, or a word would be marked twice
+        spellCheck={!own}
+        onContextMenu={(event) => {
+          // a right click on a word marked as misspelled offers what it might have meant
+          const hit = Array.from(mirrorRef.current?.querySelectorAll<HTMLElement>('.spell-error') ?? []).find(
+            (span) =>
+              Array.from(span.getClientRects()).some(
+                (rect) =>
+                  event.clientX >= rect.left &&
+                  event.clientX <= rect.right &&
+                  event.clientY >= rect.top &&
+                  event.clientY <= rect.bottom,
+              ),
+          );
+          const item = hit ? wrong.find((entry) => String(entry.from) === hit.dataset.from) : undefined;
+          if (!item) return;
           event.preventDefault();
-          onEnter(null);
-        } else if (event.key === 'Enter' && !event.nativeEvent.isComposing) {
-          event.preventDefault();
-          if (readOnly) return onEnter(null);
-          const rest = target.value.slice(target.selectionEnd).trim();
-          if (rest)
-            run({
-              type: 'page.rename',
-              id: page.id,
-              title: target.value.slice(0, target.selectionStart).trimEnd(),
-              now: Date.now(),
-            });
-          onEnter(rest);
+          setSpellMenu({ ...item, rect: new DOMRect(event.clientX, event.clientY, 0, 0), suggestions: null });
+          void desktop
+            ?.spellSuggest?.(item.word)
+            .then((suggestions) =>
+              setSpellMenu((current) =>
+                current?.from === item.from ? { ...current, suggestions } : current,
+              ),
+            );
+        }}
+        onChange={(event) =>
+          run({ type: 'page.rename', id: page.id, title: event.target.value, now: Date.now() })
         }
-      }}
-    />
+        onKeyDown={(event) => {
+          const target = event.currentTarget;
+          const atEnd =
+            target.selectionStart === target.value.length && target.selectionEnd === target.value.length;
+          if (event.key === 'ArrowDown' && atEnd) {
+            event.preventDefault();
+            onEnter(null);
+          } else if (event.key === 'Enter' && !event.nativeEvent.isComposing) {
+            event.preventDefault();
+            if (readOnly) return onEnter(null);
+            const rest = target.value.slice(target.selectionEnd).trim();
+            if (rest)
+              run({
+                type: 'page.rename',
+                id: page.id,
+                title: target.value.slice(0, target.selectionStart).trimEnd(),
+                now: Date.now(),
+              });
+            onEnter(rest);
+          }
+        }}
+      />
+      {spellMenu && (
+        <Menu
+          anchor={spellMenu.rect}
+          label={t('editor.spelling.menu')}
+          onClose={() => setSpellMenu(null)}
+          entries={[
+            ...(spellMenu.suggestions === null
+              ? [{ label: t('editor.spelling.looking'), disabled: true, onSelect: () => {} }]
+              : spellMenu.suggestions.length === 0
+                ? [{ label: t('editor.spelling.none'), disabled: true, onSelect: () => {} }]
+                : spellMenu.suggestions.map((suggestion) => ({
+                    label: suggestion,
+                    onSelect: () => {
+                      const { from, to, word } = spellMenu;
+                      const title = getState().pages[page.id]?.title ?? '';
+                      if (title.slice(from, to).replace(/’/g, "'") !== word) return;
+                      run({
+                        type: 'page.rename',
+                        id: page.id,
+                        title: title.slice(0, from) + suggestion + title.slice(to),
+                        now: Date.now(),
+                      });
+                    },
+                  }))),
+            { separator: true as const },
+            {
+              label: t('editor.spelling.add', { word: spellMenu.word }),
+              icon: BookPlus,
+              onSelect: () =>
+                void desktop?.spellAdd?.(spellMenu.word).then(() => forgetSpelling(spellMenu.word)),
+            },
+          ]}
+        />
+      )}
+    </div>
   );
 }
 
@@ -792,14 +933,33 @@ function Outline({ doc }: { doc: DocNode }) {
   // read from the page as it is drawn, so the list follows columns left to right and only shows what an
   // open toggle shows
   useEffect(() => {
-    const frame = requestAnimationFrame(() => {
+    let frame = 0;
+    const read = () => {
+      frame = 0;
       const next = elements().map((element) => ({
         level: headingLevel(element),
         text: element.textContent!.trim(),
       }));
       setHeadings((current) => (JSON.stringify(current) === JSON.stringify(next) ? current : next));
+    };
+    const schedule = () => {
+      if (!frame) frame = requestAnimationFrame(read);
+    };
+    schedule();
+    // a toggle opens itself only once the page is drawn, after switching pages or at start, so the list is
+    // read again whenever what the page shows changes
+    const prose = ref.current?.closest('.view')?.querySelector('.editor-surface .prose');
+    const observer = prose ? new MutationObserver(schedule) : null;
+    observer?.observe(prose!, {
+      subtree: true,
+      childList: true,
+      attributes: true,
+      attributeFilter: ['open', 'class', 'hidden', 'data-open'],
     });
-    return () => cancelAnimationFrame(frame);
+    return () => {
+      observer?.disconnect();
+      if (frame) cancelAnimationFrame(frame);
+    };
   }, [doc]);
   // measured on the view it sits in, so a narrow side of a split hides it
   useEffect(() => {
@@ -810,6 +970,12 @@ function Outline({ doc }: { doc: DocNode }) {
     );
     observer.observe(view);
     return () => observer.disconnect();
+  }, [enough]);
+  // too narrow for the list beside the page, as a side of a split is, it opens from a button in the top bar
+  const [slot, setSlot] = useState<HTMLElement | null>(null);
+  const [opened, setOpened] = useState(false);
+  useEffect(() => {
+    setSlot(ref.current?.closest('.view')?.querySelector<HTMLElement>('.topbar-outline-slot') ?? null);
   }, [enough]);
   useEffect(() => {
     const view = ref.current?.closest('.view');
@@ -861,6 +1027,34 @@ function Outline({ doc }: { doc: DocNode }) {
       if (!next.delete(index)) next.add(index);
       return next;
     });
+  const list = (
+    <ul>
+      {headings.map((heading, index) =>
+        hidden.has(index) ? null : (
+          <li
+            key={index}
+            className={index === marked ? 'is-active' : undefined}
+            style={{ '--level': heading.level } as React.CSSProperties}
+          >
+            {hasChildren(index) && (
+              <button
+                type="button"
+                className="outline-fold"
+                aria-expanded={!folded.has(index)}
+                aria-label={folded.has(index) ? t('common.expand') : t('common.collapse')}
+                onClick={() => toggle(index)}
+              >
+                <ChevronRight size={12} />
+              </button>
+            )}
+            <button type="button" className="outline-link" onClick={() => jump(index)}>
+              {heading.text}
+            </button>
+          </li>
+        ),
+      )}
+    </ul>
+  );
   return (
     <nav
       ref={ref}
@@ -869,32 +1063,34 @@ function Outline({ doc }: { doc: DocNode }) {
       aria-label={t('page.outlineAria')}
     >
       <p className="page-outline-title">{t('page.onThisPage')}</p>
-      <ul>
-        {headings.map((heading, index) =>
-          hidden.has(index) ? null : (
-            <li
-              key={index}
-              className={index === marked ? 'is-active' : undefined}
-              style={{ '--level': heading.level } as React.CSSProperties}
+      {roomy && list}
+      {!roomy &&
+        slot &&
+        createPortal(
+          <span
+            className={`outline-pop${opened ? ' is-open' : ''}`}
+            onMouseEnter={() => setOpened(true)}
+            onMouseLeave={() => setOpened(false)}
+          >
+            <button
+              type="button"
+              className={`icon-button${opened ? ' is-active' : ''}`}
+              aria-label={t('page.onThisPage')}
+              title={t('page.onThisPage')}
+              aria-expanded={opened}
+              onClick={() => setOpened((current) => !current)}
             >
-              {hasChildren(index) && (
-                <button
-                  type="button"
-                  className="outline-fold"
-                  aria-expanded={!folded.has(index)}
-                  aria-label={folded.has(index) ? t('common.expand') : t('common.collapse')}
-                  onClick={() => toggle(index)}
-                >
-                  <ChevronRight size={12} />
-                </button>
-              )}
-              <button type="button" className="outline-link" onClick={() => jump(index)}>
-                {heading.text}
-              </button>
-            </li>
-          ),
+              <TableOfContents size={16} strokeWidth={1.75} />
+            </button>
+            {opened && (
+              <div className="outline-pop-panel page-outline-panel popover" role="navigation">
+                <p className="page-outline-title">{t('page.onThisPage')}</p>
+                {list}
+              </div>
+            )}
+          </span>,
+          slot,
         )}
-      </ul>
     </nav>
   );
 }

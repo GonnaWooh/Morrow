@@ -1,22 +1,37 @@
-import { ExternalLink, FilePlus2, X } from 'lucide-react';
+import { ExternalLink, FilePlus2, Trash2, X } from 'lucide-react';
 import { useEffect, useState } from 'react';
+import type { Dispatch, SetStateAction } from 'react';
 import { dateKey, parseDateKey } from '../../core/daily';
 import { displayTitle } from '../../core/model';
 import { formatRepeat, parseRepeat } from '../../core/repeat';
-import type { RepeatRule, RepeatUnit } from '../../core/repeat';
-import { updateTask } from '../../core/tasks';
+import type { NthDay, NthKind, RepeatRule, RepeatUnit } from '../../core/repeat';
+import { removeTask, tasksInDoc, updateTask } from '../../core/tasks';
 import type { TaskRef } from '../../core/tasks';
-import { t } from '../i18n';
+import { dateLocale, t } from '../i18n';
 import { createPage } from '../operations';
-import { remindersFor, removeReminders, setReminderAt } from '../reminders';
+import {
+  forgetReminders,
+  removeReminders,
+  setRemindersAt,
+  taskReminderKey,
+  taskReminders,
+} from '../reminders';
 import { openPage } from '../router';
+import { toast } from '../ui';
 import { getState, run } from '../workspace';
 import { zonedMoment } from '../zones';
 import { DateField } from './MonthPicker';
 import { Switch } from './primitives';
+import { ReminderOffsets } from './ReminderOffsets';
 
 type RepeatChoice = 'none' | 'day' | 'weekday' | 'week' | 'month' | 'year' | 'custom';
-type RemindChoice = 'none' | '0' | '5' | '15' | '30' | '60' | '1440';
+
+function startOf(date: string, time: string): number {
+  const day = parseDateKey(date)!;
+  const [hour, minute] = time.split(':').map(Number);
+  return zonedMoment(day.getFullYear(), day.getMonth(), day.getDate(), hour ?? 9, minute ?? 0);
+}
+
 type EndChoice = 'never' | 'on' | 'after';
 
 const PRESETS: Record<Exclude<RepeatChoice, 'none' | 'custom'>, RepeatRule> = {
@@ -29,8 +44,89 @@ const PRESETS: Record<Exclude<RepeatChoice, 'none' | 'custom'>, RepeatRule> = {
 
 function choiceOf(rule: RepeatRule | null): RepeatChoice {
   if (!rule) return 'none';
-  if (rule.every === 1 && !rule.whenDone) return rule.unit;
+  const picks = rule.weekdays || rule.monthDays || rule.nth || rule.months || rule.skipWeekends;
+  if (rule.every === 1 && !rule.whenDone && !picks) return rule.unit;
   return 'custom';
+}
+
+// the week from monday, and the names of days and months in the language of the app
+const WEEK = [1, 2, 3, 4, 5, 6, 0];
+const dayName = (day: number) =>
+  new Date(2026, 10, 15 + day).toLocaleDateString(dateLocale(), { weekday: 'short' });
+const monthName = (month: number) =>
+  new Date(2026, month, 1).toLocaleDateString(dateLocale(), { month: 'short' });
+
+function Toggles<T extends number>({
+  values,
+  picked,
+  label,
+  name,
+  onChange,
+  className = '',
+}: {
+  values: T[];
+  picked: T[];
+  label: string;
+  name: (value: T) => string;
+  onChange: Dispatch<SetStateAction<T[]>>;
+  className?: string;
+}) {
+  return (
+    <span className={`repeat-picks ${className}`} role="group" aria-label={label}>
+      {values.map((value) => (
+        <button
+          key={value}
+          type="button"
+          aria-pressed={picked.includes(value)}
+          className={picked.includes(value) ? 'is-active' : ''}
+          onClick={() =>
+            onChange((list) =>
+              list.includes(value) ? list.filter((each) => each !== value) : [...list, value],
+            )
+          }
+        >
+          {name(value)}
+        </button>
+      ))}
+    </span>
+  );
+}
+
+function NthPicker({ value, onChange }: { value: NthDay; onChange: (next: NthDay) => void }) {
+  return (
+    <>
+      <select
+        className="text-input small"
+        aria-label={t('tasks.repeatWhich')}
+        value={value.which}
+        onChange={(event) => onChange({ ...value, which: Number(event.target.value) })}
+      >
+        {[1, 2, 3, 4, 5, -1].map((which) => (
+          <option key={which} value={which}>
+            {t(`tasks.which.${which === -1 ? 'last' : (String(which) as '1' | '2' | '3' | '4' | '5')}`)}
+          </option>
+        ))}
+      </select>
+      <select
+        className="text-input small"
+        aria-label={t('tasks.repeatKind')}
+        value={String(value.kind)}
+        onChange={(event) => {
+          const raw = event.target.value;
+          onChange({ ...value, kind: /^\d$/.test(raw) ? Number(raw) : (raw as NthKind) });
+        }}
+      >
+        {WEEK.map((day) => (
+          <option key={day} value={day}>
+            {new Date(2026, 10, 15 + day).toLocaleDateString(dateLocale(), { weekday: 'long' })}
+          </option>
+        ))}
+        <option value="day">{t('tasks.kinds.day')}</option>
+        <option value="weekday">{t('tasks.kinds.weekday')}</option>
+        <option value="weekend">{t('tasks.kinds.weekend')}</option>
+      </select>
+    </>
+  );
 }
 
 // a task from the tasks calendar in full: what it is, when it starts and ends or whether it lasts all day,
@@ -44,7 +140,7 @@ export function TaskDetails({ task, onClose }: { task: TaskRef; onClose: () => v
   const [allDay, setAllDay] = useState(!task.time);
   const [time, setTime] = useState(task.time ?? '09:00');
   const [end, setEnd] = useState<string | null>(task.end);
-  const [endTime, setEndTime] = useState(task.endTime ?? '10:00');
+  const [endTime, setEndTime] = useState<string | null>(task.endTime);
   const [repeat, setRepeat] = useState<RepeatChoice>(choiceOf(parsed));
   const [every, setEvery] = useState(parsed?.every ?? 1);
   const [unit, setUnit] = useState<RepeatUnit>(parsed?.unit ?? 'week');
@@ -52,13 +148,39 @@ export function TaskDetails({ task, onClose }: { task: TaskRef; onClose: () => v
   const [ends, setEnds] = useState<EndChoice>(parsed?.until ? 'on' : parsed?.count ? 'after' : 'never');
   const [until, setUntil] = useState<string | null>(parsed?.until ?? null);
   const [count, setCount] = useState(parsed?.count ?? 5);
-  const existing = task.date ? remindersFor(task.pageId, task.date)[0] : undefined;
-  const [remind, setRemind] = useState<RemindChoice>(existing ? '0' : 'none');
+  // the days a custom rule picks
+  const startDay = parseDateKey(task.date ?? '') ?? new Date();
+  const [weekdays, setWeekdays] = useState<number[]>(parsed?.weekdays ?? [startDay.getDay()]);
+  const [monthMode, setMonthMode] = useState<'each' | 'nth'>(parsed?.nth ? 'nth' : 'each');
+  const [monthDays, setMonthDays] = useState<number[]>(parsed?.monthDays ?? [startDay.getDate()]);
+  const [nth, setNth] = useState<NthDay>(
+    parsed?.nth ?? { which: Math.min(5, Math.ceil(startDay.getDate() / 7)), kind: startDay.getDay() },
+  );
+  const [months, setMonths] = useState<number[]>(parsed?.months ?? [startDay.getMonth()]);
+  const [yearNth, setYearNth] = useState(parsed?.unit === 'year' && !!parsed.nth);
+  const [skipWeekends, setSkipWeekends] = useState(parsed?.skipWeekends === true);
+  const [notes, setNotes] = useState(task.notes);
+  // the reminders it has, read back as how long before it starts each goes off. ones set before reminders
+  // knew their task become this task's when it is saved
+  const [kept] = useState(() =>
+    task.date
+      ? taskReminders(task.pageId, task.date, task.text, startOf(task.date, task.time ?? '09:00'))
+      : { list: [], untold: false },
+  );
+  const [reminds, setReminds] = useState<number[]>(() => {
+    if (!task.date) return [];
+    const start = startOf(task.date, task.time ?? '09:00');
+    return [...new Set(kept.list.map((item) => Math.max(0, Math.round((start - item.at) / 60_000))))].sort(
+      (a, b) => a - b,
+    );
+  });
   const page = getState().pages[task.pageId];
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       if (event.key !== 'Escape') return;
+      // escape in a picker opened from here closes the picker and leaves the task open
+      if ((event.target as HTMLElement | null)?.closest?.('.floating-layer')) return;
       event.preventDefault();
       event.stopPropagation();
       onClose();
@@ -73,6 +195,17 @@ export function TaskDetails({ task, onClose }: { task: TaskRef; onClose: () => v
       repeat === 'custom'
         ? { every: Math.max(1, every), unit, ...(whenDone ? { whenDone } : {}) }
         : { ...PRESETS[repeat] };
+    if (repeat === 'custom') {
+      const sorted = (list: number[]) =>
+        [...new Set(list)].sort((a, b) => (a === -1 ? 99 : a) - (b === -1 ? 99 : b));
+      if (unit === 'week' && weekdays.length) base.weekdays = sorted(weekdays);
+      if (unit === 'month' && monthMode === 'each' && monthDays.length) base.monthDays = sorted(monthDays);
+      if (unit === 'month' && monthMode === 'nth') base.nth = nth;
+      if (unit === 'year' && months.length) base.months = sorted(months);
+      if (unit === 'year' && yearNth) base.nth = nth;
+      if ((unit === 'day' || (unit === 'month' && monthMode === 'each')) && skipWeekends)
+        base.skipWeekends = true;
+    }
     if (ends === 'on' && until) base.until = until;
     if (ends === 'after') base.count = Math.max(1, count);
     return base;
@@ -82,6 +215,9 @@ export function TaskDetails({ task, onClose }: { task: TaskRef; onClose: () => v
     const doc = getState().docs[task.pageId];
     if (!doc) return;
     const ruleNow = rule();
+    const lastDay = end && date && end > date ? end : null;
+    // an end time alone ends the task the day it starts, and one that is not after the start ends nothing
+    const finish = !allDay && endTime && (lastDay || endTime > time) ? endTime : null;
     const next = updateTask(
       doc,
       task.index,
@@ -89,29 +225,66 @@ export function TaskDetails({ task, onClose }: { task: TaskRef; onClose: () => v
         text,
         date,
         time: allDay ? null : time,
-        end: end && date && end >= date ? end : null,
-        endTime: allDay ? null : endTime,
+        end: lastDay ?? (finish ? date : null),
+        endTime: finish,
         repeat: ruleNow ? formatRepeat(ruleNow) : null,
+        notes,
         ...(link ? { link } : {}),
       },
       task.text,
     );
     if (!next) return;
     run({ type: 'page.setDoc', id: task.pageId, doc: next, now: Date.now() });
-    // the reminder follows the task's day and time
-    if (task.date) removeReminders(task.pageId, task.date);
-    if (date && remind !== 'none') {
-      const day = parseDateKey(date)!;
-      const [hour, minute] = (allDay ? '09:00' : time).split(':').map(Number);
-      const start = zonedMoment(day.getFullYear(), day.getMonth(), day.getDate(), hour ?? 9, minute ?? 0);
-      setReminderAt(
+    // the reminders follow the task's day, time and words
+    if (task.date) {
+      removeReminders(task.pageId, task.date, taskReminderKey(task.text));
+      if (kept.untold) forgetReminders(kept.list.map((item) => item.id));
+    }
+    if (date && reminds.length) {
+      const start = startOf(date, allDay ? '09:00' : time);
+      setRemindersAt(
         task.pageId,
         date,
-        start - Number(remind) * 60_000,
+        reminds.map((minutes) => start - minutes * 60_000),
         ruleNow ? formatRepeat(ruleNow) : null,
+        taskReminderKey(text),
       );
     }
     onClose();
+  };
+
+  // the task goes from the page it is written in, with what is under it and its reminders
+  const remove = () => {
+    const before = getState().docs[task.pageId];
+    const there = before && tasksInDoc(task.pageId, before).find((item) => item.index === task.index);
+    const removed = there?.text === task.text ? removeTask(before!, task.index) : null;
+    onClose();
+    if (!removed) return;
+    run({ type: 'page.setDoc', id: task.pageId, doc: removed.doc, now: Date.now() });
+    if (task.date) {
+      removeReminders(task.pageId, task.date, taskReminderKey(task.text));
+      if (kept.untold) forgetReminders(kept.list.map((item) => item.id));
+    }
+    const left = getState().docs[task.pageId];
+    const undo = () => {
+      const now = getState().docs[task.pageId];
+      if (!now) return;
+      // with something written since, the task comes back at the end of the page rather than undoing that too
+      const doc =
+        now === left
+          ? before!
+          : { ...now, content: [...(now.content ?? []), { type: 'taskList', content: [removed.task] }] };
+      run({ type: 'page.setDoc', id: task.pageId, doc, now: Date.now() });
+      if (task.date && kept.list.length)
+        setRemindersAt(
+          task.pageId,
+          task.date,
+          kept.list.map((item) => item.at),
+          task.repeat,
+          taskReminderKey(task.text),
+        );
+    };
+    toast(t('tasks.deleted'), { action: { label: t('toasts.undo'), run: undo } });
   };
 
   const makePage = () => {
@@ -159,15 +332,17 @@ export function TaskDetails({ task, onClose }: { task: TaskRef; onClose: () => v
           <span>{t('tasks.starts')}</span>
           <span className="task-details-when">
             <DateField label={t('tasks.starts')} value={date} onChange={setDate} />
-            {!allDay && (
-              <input
-                type="time"
-                className="text-input small"
-                value={time}
-                aria-label={t('tasks.startTime')}
-                onChange={(event) => setTime(event.target.value)}
-              />
-            )}
+            {/* always there to be filled in, which makes a task that lasted all day one with a time */}
+            <input
+              type="time"
+              className="text-input small"
+              value={allDay ? '' : time}
+              aria-label={t('tasks.startTime')}
+              onChange={(event) => {
+                if (event.target.value) setTime(event.target.value);
+                setAllDay(!event.target.value);
+              }}
+            />
           </span>
           <span>{t('tasks.ends')}</span>
           <span className="task-details-when">
@@ -177,34 +352,21 @@ export function TaskDetails({ task, onClose }: { task: TaskRef; onClose: () => v
               placeholder={t('tasks.sameDay')}
               onChange={setEnd}
             />
-            {!allDay && end && (
-              <input
-                type="time"
-                className="text-input small"
-                value={endTime}
-                aria-label={t('tasks.endTime')}
-                onChange={(event) => setEndTime(event.target.value)}
-              />
-            )}
+            <input
+              type="time"
+              className="text-input small"
+              value={allDay ? '' : (endTime ?? '')}
+              aria-label={t('tasks.endTime')}
+              onChange={(event) => {
+                setEndTime(event.target.value || null);
+                if (event.target.value) setAllDay(false);
+              }}
+            />
           </span>
           <span>{t('tasks.remindMe')}</span>
-          <select
-            className="text-input small"
-            value={remind}
-            onChange={(event) => setRemind(event.target.value as RemindChoice)}
-          >
-            <option value="none">{t('tasks.remindNone')}</option>
-            <option value="0">{allDay ? t('tasks.remindMorning') : t('tasks.remindAtStart')}</option>
-            {!allDay && (
-              <>
-                <option value="5">{t('tasks.remindBefore', { minutes: 5 })}</option>
-                <option value="15">{t('tasks.remindBefore', { minutes: 15 })}</option>
-                <option value="30">{t('tasks.remindBefore', { minutes: 30 })}</option>
-                <option value="60">{t('tasks.remindHourBefore')}</option>
-              </>
-            )}
-            <option value="1440">{t('tasks.remindDayBefore')}</option>
-          </select>
+          <span className="task-details-when task-reminders">
+            <ReminderOffsets value={reminds} onChange={setReminds} allDay={allDay} />
+          </span>
           <span>{t('tasks.repeat')}</span>
           <select
             className="text-input small"
@@ -251,6 +413,79 @@ export function TaskDetails({ task, onClose }: { task: TaskRef; onClose: () => v
                   {t('tasks.fromDone')}
                 </label>
               </span>
+              <span>{t('tasks.repeatOn')}</span>
+              <span className="task-details-when task-repeat-picks">
+                {unit === 'week' && (
+                  <Toggles
+                    values={WEEK}
+                    picked={weekdays}
+                    label={t('tasks.repeatOn')}
+                    name={dayName}
+                    onChange={setWeekdays}
+                  />
+                )}
+                {unit === 'month' && (
+                  <>
+                    <span className="segmented" role="radiogroup" aria-label={t('tasks.repeatOn')}>
+                      {(['each', 'nth'] as const).map((mode) => (
+                        <button
+                          key={mode}
+                          type="button"
+                          role="radio"
+                          aria-checked={monthMode === mode}
+                          className={monthMode === mode ? 'is-active' : ''}
+                          onClick={() => setMonthMode(mode)}
+                        >
+                          {mode === 'each' ? t('tasks.monthEach') : t('tasks.monthOnThe')}
+                        </button>
+                      ))}
+                    </span>
+                    {monthMode === 'each' ? (
+                      <Toggles
+                        className="is-days"
+                        values={[...Array.from({ length: 31 }, (_, index) => index + 1), -1]}
+                        picked={monthDays}
+                        label={t('tasks.monthEach')}
+                        name={(day) => (day === -1 ? t('tasks.lastDay') : String(day))}
+                        onChange={setMonthDays}
+                      />
+                    ) : (
+                      <NthPicker value={nth} onChange={setNth} />
+                    )}
+                  </>
+                )}
+                {unit === 'year' && (
+                  <>
+                    <Toggles
+                      className="is-months"
+                      values={Array.from({ length: 12 }, (_, index) => index)}
+                      picked={months}
+                      label={t('tasks.repeatIn')}
+                      name={monthName}
+                      onChange={setMonths}
+                    />
+                    <label className="task-details-check">
+                      <input
+                        type="checkbox"
+                        checked={yearNth}
+                        onChange={(event) => setYearNth(event.target.checked)}
+                      />
+                      {t('tasks.monthOnThe')}
+                    </label>
+                    {yearNth && <NthPicker value={nth} onChange={setNth} />}
+                  </>
+                )}
+                {(unit === 'day' || (unit === 'month' && monthMode === 'each')) && (
+                  <label className="task-details-check">
+                    <input
+                      type="checkbox"
+                      checked={skipWeekends}
+                      onChange={(event) => setSkipWeekends(event.target.checked)}
+                    />
+                    {t('tasks.skipWeekends')}
+                  </label>
+                )}
+              </span>
             </>
           )}
           {repeat !== 'none' && (
@@ -284,16 +519,34 @@ export function TaskDetails({ task, onClose }: { task: TaskRef; onClose: () => v
             </>
           )}
         </div>
+        <textarea
+          className="text-input task-details-notes"
+          aria-label={t('tasks.notes')}
+          placeholder={t('tasks.notesPlaceholder')}
+          rows={3}
+          value={notes}
+          onChange={(event) => setNotes(event.target.value)}
+          onKeyDown={(event) => {
+            // enter in the notes starts a new line rather than saving
+            if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) {
+              event.preventDefault();
+              save();
+            }
+          }}
+        />
         <div className="task-details-foot">
           <button
             type="button"
             className="button small"
-            onClick={() => openPage(task.pageId, task.text || null)}
+            onClick={() => openPage(task.pageId, null, `task:${task.index}`)}
           >
             <ExternalLink size={13} /> {t('tasks.openIn', { title: page ? displayTitle(page) : '' })}
           </button>
           <button type="button" className="button small" onClick={makePage}>
             <FilePlus2 size={13} /> {t('tasks.createPage')}
+          </button>
+          <button type="button" className="button small" onClick={remove}>
+            <Trash2 size={13} /> {t('common.delete')}
           </button>
           <span className="task-details-actions">
             <button type="button" className="button" onClick={onClose}>

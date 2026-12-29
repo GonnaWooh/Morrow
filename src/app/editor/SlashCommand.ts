@@ -5,6 +5,7 @@ import Suggestion from '@tiptap/suggestion';
 import {
   CalendarDays,
   Columns2,
+  PanelTop,
   Columns3,
   Columns4,
   ListTree,
@@ -12,6 +13,8 @@ import {
   ChevronRight,
   Highlighter,
   LayoutDashboard,
+  PenLine,
+  Waypoints,
   Sigma,
   Table2,
   Code2,
@@ -31,18 +34,23 @@ import {
   Quote,
   Table,
   Clapperboard,
+  FilePlus,
+  MousePointerClick,
 } from 'lucide-react';
 import { ListLettered } from './icons';
+import { newButtonSource, openNewButtonBlock } from './ButtonBlock';
+import type { CanvasMode } from '../../core/canvas';
 import { foldText } from '../../core/search';
 import { t } from '../i18n';
 import type { TranslationKey } from '../i18n';
 import { pickFiles } from '../platform/files';
 import { promptEmbed } from './PasteMenu';
 import { editMathNear } from './Extras';
+import { foldSection, lineToToggle } from './foldSection';
 import { insertFiles } from './Media';
 import type { MenuItem } from './SuggestionMenu';
 import { renderSuggestion } from './SuggestionMenu';
-import { listItemAtCursor, turnListItem } from './turnInto';
+import { addDivider, listItemAtCursor, turnListItem } from './turnInto';
 import type { TurnTarget } from './turnInto';
 
 interface BlockItem extends MenuItem {
@@ -51,20 +59,30 @@ interface BlockItem extends MenuItem {
 }
 
 export interface SlashOptions {
-  // makes a subpage of the open page and returns its id, used for databases and canvases
-  createChild: (kind: 'database' | 'canvas') => string | null;
+  // makes a subpage of the open page and returns its id, used for subpages, databases and canvases
+  createChild: (kind: 'page' | 'database' | 'canvas' | CanvasMode) => string | null;
+  // opens the subpage /page made, to write its title, the way notion does
+  openChild?: (id: string) => void;
 }
+
+// what the link says until the page has a title
+const LINK_LABELS = {
+  database: 'Database',
+  canvas: 'Canvas',
+  mindmap: 'Mind map',
+  handwriting: 'Handwriting',
+};
 
 const linkChild = (
   editor: Editor,
   range: Range,
   options: SlashOptions,
-  kind: 'database' | 'canvas',
+  kind: 'database' | 'canvas' | CanvasMode,
   embed = false,
 ) => {
   const id = options.createChild(kind);
   if (!id) return;
-  const label = kind === 'database' ? 'Database' : 'Canvas';
+  const label = LINK_LABELS[kind];
   chain(editor, range)
     .insertContent([
       { type: 'pageLink', attrs: embed ? { id, label, embed: true } : { id, label } },
@@ -97,6 +115,19 @@ const turnItem = (editor: Editor, range: Range, target: TurnTarget): boolean => 
   chain(editor, range).run();
   turnListItem(editor, item, target);
   return true;
+};
+
+// a line with words becomes the title of a toggle that takes in what is under it. an empty one is a new toggle
+const toggleLine = (editor: Editor, range: Range, level: number | null = null): boolean => {
+  const line = editor.state.doc.resolve(range.from).parent;
+  if (line.content.size <= range.to - range.from) return false;
+  return chain(editor, range)
+    .command(({ tr }) => {
+      if (!lineToToggle(tr, level)) return false;
+      foldSection(tr);
+      return true;
+    })
+    .run();
 };
 
 export const BLOCK_ITEMS: BlockItem[] = [
@@ -211,7 +242,7 @@ export const BLOCK_ITEMS: BlockItem[] = [
     icon: Minus,
     hint: '---',
     keywords: 'hr rule separator line',
-    run: (e, r) => chain(e, r).setHorizontalRule().run(),
+    run: (e, r) => chain(e, r).command(addDivider).run(),
   },
   {
     id: 'callout',
@@ -228,7 +259,7 @@ export const BLOCK_ITEMS: BlockItem[] = [
     icon: ChevronRight,
     hint: '>',
     keywords: 'details collapse fold accordion',
-    run: (e, r) => turnItem(e, r, { kind: 'toggle' }) || chain(e, r).setDetails().run(),
+    run: (e, r) => turnItem(e, r, { kind: 'toggle' }) || toggleLine(e, r) || chain(e, r).setDetails().run(),
   },
   ...([1, 2, 3, 4, 5, 6] as const).map((level) => ({
     id: `toggleH${level}`,
@@ -237,7 +268,7 @@ export const BLOCK_ITEMS: BlockItem[] = [
     icon: ChevronRight,
     keywords: `toggle heading h${level} collapse fold section`,
     run: (e: Editor, r: Range) => {
-      if (turnItem(e, r, { kind: 'toggle', level })) return;
+      if (turnItem(e, r, { kind: 'toggle', level }) || toggleLine(e, r, level)) return;
       chain(e, r)
         .setDetails()
         .command(({ tr }) => {
@@ -323,6 +354,22 @@ export const BLOCK_ITEMS: BlockItem[] = [
     run: (e, r) => chain(e, r).toggleHighlight().run(),
   },
   {
+    id: 'page',
+    title: 'Page',
+    description: 'A new page inside this one',
+    icon: FilePlus,
+    keywords: 'subpage new child note document',
+    run: (e, r, options) => {
+      const id = options.createChild('page');
+      if (!id) return;
+      // a line of its own linking to the new page, which then opens to be written in
+      chain(e, r)
+        .insertContent({ type: 'pageLink', attrs: { id, label: '' } })
+        .run();
+      options.openChild?.(id);
+    },
+  },
+  {
     id: 'database',
     title: 'Database',
     description: 'Table, board and calendar of pages',
@@ -335,8 +382,24 @@ export const BLOCK_ITEMS: BlockItem[] = [
     title: 'Canvas',
     description: 'Cards and arrows on a whiteboard',
     icon: LayoutDashboard,
-    keywords: 'whiteboard board diagram mind map',
+    keywords: 'whiteboard board diagram',
     run: (e, r, options) => linkChild(e, r, options, 'canvas'),
+  },
+  {
+    id: 'mindMap',
+    title: 'Mind map',
+    description: 'Topics branching out from the middle',
+    icon: Waypoints,
+    keywords: 'mind map tree brainstorm topics branches',
+    run: (e, r, options) => linkChild(e, r, options, 'mindmap'),
+  },
+  {
+    id: 'handwriting',
+    title: 'Handwriting',
+    description: 'Paper to write and sketch on with a pen',
+    icon: PenLine,
+    keywords: 'handwriting pen stylus ink sketch draw notebook paper',
+    run: (e, r, options) => linkChild(e, r, options, 'handwriting'),
   },
   {
     id: 'inlineDatabase',
@@ -345,6 +408,24 @@ export const BLOCK_ITEMS: BlockItem[] = [
     icon: Table2,
     keywords: 'inline table board embedded view',
     run: (e, r, options) => linkChild(e, r, options, 'database', true),
+  },
+  {
+    id: 'linkedView',
+    title: 'Linked view of database',
+    description: 'A view of a database from elsewhere, set out its own way',
+    icon: Table2,
+    keywords: 'linked view database filtered gallery board table embed existing',
+    // the page asks which database, then makes a view of it for this page
+    run: (e, r) => {
+      chain(e, r).run();
+      const pos = e.state.selection.from;
+      const at = e.view.coordsAtPos(pos);
+      e.view.dom.dispatchEvent(
+        new CustomEvent('morrow:linked-view', {
+          detail: { pos, rect: new DOMRect(at.left, at.top, 1, at.bottom - at.top) },
+        }),
+      );
+    },
   },
   {
     id: 'inlineCanvas',
@@ -387,12 +468,37 @@ export const BLOCK_ITEMS: BlockItem[] = [
     run: (e, r) => chain(e, r).setColumns(5).run(),
   },
   {
+    id: 'tabs',
+    title: 'Tabs',
+    description: 'Sections shown one at a time, under tabs',
+    icon: PanelTop,
+    keywords: 'tabs layout sections switch',
+    run: (e, r) => chain(e, r).setTabs().run(),
+  },
+  {
     id: 'toc',
     title: 'Table of contents',
     description: 'Every heading on this page',
     icon: ListTree,
     keywords: 'toc outline contents headings index',
     run: (e, r) => chain(e, r).insertContent({ type: 'tableOfContents' }).run(),
+  },
+  {
+    id: 'button',
+    title: 'Button',
+    description: 'Runs steps when clicked, like Notion buttons',
+    icon: MousePointerClick,
+    keywords: 'button action automation click insert template webhook',
+    run: (e, r) => {
+      chain(e, r)
+        .insertContent({
+          type: 'codeBlock',
+          attrs: { language: 'button' },
+          content: [{ type: 'text', text: newButtonSource() }],
+        })
+        .run();
+      openNewButtonBlock(e);
+    },
   },
   {
     id: 'base',
@@ -516,10 +622,25 @@ const SECTIONS: Array<[string, string[], TranslationKey]> = [
     'slash.sections.basic',
   ],
   ['media', ['image', 'file', 'embedMedia'], 'slash.sections.media'],
-  ['layout', ['columns2', 'columns3', 'columns4', 'columns5', 'table', 'toc'], 'slash.sections.layout'],
+  [
+    'layout',
+    ['columns2', 'columns3', 'columns4', 'columns5', 'tabs', 'table', 'toc'],
+    'slash.sections.layout',
+  ],
   [
     'pagesAndData',
-    ['link', 'embed', 'date', 'database', 'inlineDatabase', 'canvas', 'inlineCanvas'],
+    [
+      'link',
+      'embed',
+      'date',
+      'database',
+      'inlineDatabase',
+      'linkedView',
+      'canvas',
+      'inlineCanvas',
+      'mindMap',
+      'handwriting',
+    ],
     'slash.sections.pagesAndData',
   ],
   [
@@ -569,6 +690,15 @@ export function filterBlocks(query: string): BlockItem[] {
     .map((entry) => entry.item);
 }
 
+// runs what was picked in the menu. plugin items are listed next to the built-in ones, so they are looked
+// up there too, or picking one would leave the typed slash and do nothing
+export function runSlashItem(editor: Editor, range: Range, id: string, options: SlashOptions): void {
+  const item =
+    BLOCK_ITEMS.find((candidate) => candidate.id === id) ??
+    pluginBlocks().find((candidate) => candidate.id === id);
+  item?.run(editor, range, options);
+}
+
 const slashItems = (query: string): MenuItem[] =>
   query.length > 40 || /^\s|\s{2}/.test(query) ? [] : filterBlocks(query).slice(0, 40);
 
@@ -595,10 +725,7 @@ export const SlashCommand = Extension.create<SlashOptions>({
           return slashItems(state.doc.textBetween(range.from + 1, range.to, ' ')).length > 0;
         },
         items: ({ query }) => slashItems(query),
-        command: ({ editor, range, props }) => {
-          const item = BLOCK_ITEMS.find((candidate) => candidate.id === props.id);
-          item?.run(editor, range, options);
-        },
+        command: ({ editor, range, props }) => runSlashItem(editor, range, String(props.id), options),
         render: renderSuggestion(
           () => t('slash.menu.insertBlock'),
           () => t('slash.menu.noMatchingBlocks'),

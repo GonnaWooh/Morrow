@@ -4,6 +4,10 @@ import { mergeAttributes, Node } from '@tiptap/core';
 import type { Editor } from '@tiptap/core';
 import { t } from '../i18n';
 import { desktop, openExternal } from '../platform/desktop';
+import { getPreferences } from '../platform/preferences';
+import { sizeAndPlace } from './Media';
+import { findIcon, knownIcon, pageHead } from './siteIcons';
+import type { SiteIcon } from './siteIcons';
 
 export function hostOf(url: string): string {
   try {
@@ -23,9 +27,9 @@ export interface LinkPreview {
 // title, and the description it gives. without a connection, the site's name stands in
 export async function linkPreview(url: string): Promise<LinkPreview> {
   const fallback = { title: hostOf(url), description: '', site: hostOf(url) };
-  const html = await desktop?.fetchPageHead?.(url).catch(() => null);
-  if (!html) return fallback;
-  const doc = new DOMParser().parseFromString(html, 'text/html');
+  const head = await pageHead(url);
+  if (!head) return fallback;
+  const doc = new DOMParser().parseFromString(head.html, 'text/html');
   const meta = (...names: string[]) => {
     for (const name of names) {
       const value = doc
@@ -49,6 +53,28 @@ export async function linkPreview(url: string): Promise<LinkPreview> {
 const globe =
   '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M2 12h20"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>';
 
+// the icon of the site a link goes to, or a globe when it has none or web content waits to be asked for in Settings
+function siteIcon(url: string): HTMLElement {
+  const holder = document.createElement('span');
+  holder.className = 'site-icon';
+  holder.innerHTML = globe;
+  const show = (icon: SiteIcon) => {
+    const image = document.createElement('img');
+    image.alt = '';
+    image.width = 14;
+    image.height = 14;
+    image.draggable = false;
+    image.referrerPolicy = 'no-referrer';
+    image.src = icon.src;
+    if (icon.tone) holder.dataset.tone = icon.tone;
+    holder.replaceChildren(image);
+  };
+  const known = knownIcon(url);
+  if (known) show(known);
+  else void findIcon(url).then((icon) => icon && show(icon));
+  return holder;
+}
+
 // a website shown in the page. it only loads when asked, opening a page never contacts anyone, and it runs
 // walled off from morrow, unable to reach it or move it elsewhere
 export const WebEmbed = Node.create({
@@ -62,6 +88,9 @@ export const WebEmbed = Node.create({
     return {
       src: { default: '' },
       height: { default: null },
+      width: { default: null },
+      // only the website itself, without the bar above it and the border around it
+      clean: { default: false },
     };
   },
 
@@ -72,13 +101,26 @@ export const WebEmbed = Node.create({
         getAttrs: (element) => {
           const src = element.getAttribute('src') ?? '';
           if (!/^https:\/\//i.test(src)) return false;
-          const height = Number(element.getAttribute('height'));
-          return { src, height: Number.isFinite(height) && height > 0 ? height : null };
+          const size = (name: string) => {
+            const value = Number(element.getAttribute(name));
+            return Number.isFinite(value) && value > 0 ? value : null;
+          };
+          return {
+            src,
+            height: size('height'),
+            width: size('width'),
+            clean: element.hasAttribute('data-clean'),
+          };
         },
       },
       {
         tag: 'div[data-web-embed]',
-        getAttrs: (element) => ({ src: element.getAttribute('data-web-embed') }),
+        getAttrs: (element) => ({
+          src: element.getAttribute('data-web-embed'),
+          height: Number(element.getAttribute('height')) || null,
+          width: Number(element.getAttribute('width')) || null,
+          clean: element.getAttribute('clean') === 'true',
+        }),
       },
     ];
   },
@@ -94,15 +136,19 @@ export const WebEmbed = Node.create({
   addNodeView() {
     return ({ node, getPos, editor }) => {
       let current = node;
+      // as wide as the page, what is drawn in it can be narrower
+      const block = document.createElement('div');
+      block.className = 'web-embed-block';
+      block.contentEditable = 'false';
       const dom = document.createElement('div');
       dom.className = 'web-embed';
-      dom.contentEditable = 'false';
+      dom.classList.toggle('is-clean', node.attrs.clean === true);
+      block.append(dom);
       const bar = document.createElement('div');
       bar.className = 'web-embed-bar';
       const host = document.createElement('span');
       host.className = 'web-embed-host';
-      host.innerHTML = globe;
-      host.append(hostOf(String(node.attrs.src)));
+      host.append(siteIcon(String(node.attrs.src)), hostOf(String(node.attrs.src)));
       const open = document.createElement('button');
       open.type = 'button';
       open.className = 'link-button small';
@@ -117,10 +163,18 @@ export const WebEmbed = Node.create({
       load.type = 'button';
       load.className = 'button small web-embed-load';
       load.textContent = t('editor.web.load');
-      load.addEventListener('click', async (event) => {
-        event.preventDefault();
+      const show = async () => {
+        const src = String(current.attrs.src);
+        load.disabled = true;
+        // a site that refuses to be shown in another page would only show an error in the frame, it gets a
+        // card that opens it in the browser instead
+        const allowed = desktop?.frameAllowed ? await desktop.frameAllowed(src).catch(() => true) : true;
+        if (!allowed) {
+          body.replaceChildren(refusedCard(src));
+          return;
+        }
         // the window lets the site load in the frame rather than sending it to the browser
-        await desktop?.allowFrame?.(String(current.attrs.src)).catch(() => false);
+        await desktop?.allowFrame?.(src).catch(() => false);
         const frame = document.createElement('iframe');
         frame.src = String(current.attrs.src);
         frame.title = hostOf(String(current.attrs.src));
@@ -132,8 +186,14 @@ export const WebEmbed = Node.create({
         frame.allow = 'fullscreen; clipboard-write; encrypted-media; picture-in-picture';
         frame.referrerPolicy = 'strict-origin-when-cross-origin';
         body.replaceChildren(frame);
+      };
+      load.addEventListener('click', (event) => {
+        event.preventDefault();
+        void show();
       });
       body.append(load);
+      // shown straight away unless web content waits to be asked for in Settings
+      if (getPreferences().webContent && /^https:\/\//i.test(String(node.attrs.src))) void show();
       dom.append(bar, body);
       // dragged at its bottom edge to make it taller or shorter
       if (editor.isEditable) {
@@ -147,7 +207,7 @@ export const WebEmbed = Node.create({
           // the frame would take the pointer while it passes over it
           body.style.pointerEvents = 'none';
           const move = (moved: PointerEvent) => {
-            next = Math.round(Math.min(1600, Math.max(160, start + moved.clientY - startY)));
+            next = Math.round(Math.min(1600, Math.max(40, start + moved.clientY - startY)));
             body.style.height = `${next}px`;
           };
           const up = () => {
@@ -165,22 +225,49 @@ export const WebEmbed = Node.create({
         });
         dom.append(grip);
       }
+      const place = sizeAndPlace({ dom: block, frame: dom, sized: dom, least: 120 }, node, getPos, editor);
       return {
-        dom,
+        dom: block,
         update: (updated) => {
           if (updated.type !== current.type || updated.attrs.src !== current.attrs.src) return false;
           current = updated;
           body.style.height = `${height()}px`;
+          dom.classList.toggle('is-clean', current.attrs.clean === true);
+          place(current);
           return true;
         },
         stopEvent: (event) =>
           event.target instanceof HTMLButtonElement ||
-          (event.target as Element)?.closest?.('.web-embed-body') !== null,
+          Boolean((event.target as Element)?.closest?.('.web-embed-body, .web-embed-grip, .image-resize')),
         ignoreMutation: () => true,
       };
     };
   },
 });
+
+// what a website that won't be shown in another page shows instead: its icon, title and what it says about
+// itself, with a button that opens it in the browser
+function refusedCard(src: string): HTMLElement {
+  const card = document.createElement('div');
+  card.className = 'web-embed-refused';
+  const title = document.createElement('span');
+  title.className = 'web-embed-refused-title';
+  title.append(siteIcon(src), hostOf(src));
+  const description = document.createElement('span');
+  description.className = 'web-embed-refused-text';
+  description.textContent = t('editor.web.refused');
+  const open = document.createElement('button');
+  open.type = 'button';
+  open.className = 'button small';
+  open.textContent = t('editor.web.openInBrowser');
+  open.addEventListener('click', () => openExternal(src));
+  card.append(title, description, open);
+  void linkPreview(src).then((preview) => {
+    if (preview.title) title.lastChild!.textContent = preview.title;
+    if (preview.description) description.textContent = preview.description;
+  });
+  return card;
+}
 
 // a link as a card: the page's title, what it says about itself, and its site
 export const Bookmark = Node.create({
@@ -240,8 +327,7 @@ export const Bookmark = Node.create({
       }
       const site = document.createElement('span');
       site.className = 'bookmark-site';
-      site.innerHTML = globe;
-      site.append(String(node.attrs.href).replace(/^https?:\/\//, ''));
+      site.append(siteIcon(String(node.attrs.href)), String(node.attrs.href).replace(/^https?:\/\//, ''));
       text.append(site);
       dom.append(text);
       dom.addEventListener('click', (event) => {
@@ -296,7 +382,7 @@ export const LinkMention = Node.create({
       dom.contentEditable = 'false';
       dom.href = String(node.attrs.href);
       dom.title = String(node.attrs.href);
-      dom.innerHTML = globe;
+      dom.append(siteIcon(String(node.attrs.href)));
       const label = document.createElement('span');
       label.textContent = String(node.attrs.title || hostOf(String(node.attrs.href)));
       dom.append(label);
@@ -324,6 +410,8 @@ export function insertLinkAs(
     return;
   }
   const placeholder = hostOf(url);
+  // its icon is part of what was asked for, also while websites wait for a click
+  void findIcon(url, true);
   chain
     .insertContentAt(
       from,

@@ -1,5 +1,6 @@
 // a page as a word document: the files of a .docx, written from the page's blocks. headings, lists, tasks,
 // quotes, code, tables, pictures, links and the usual text formatting come through as word's own
+import { tableGrid } from './markdown/serialize';
 import type { DocMark, DocNode } from './model';
 
 export interface DocxPicture {
@@ -38,6 +39,9 @@ const HIGHLIGHTS: Record<string, string> = {
   orange: 'yellow',
   gray: 'lightGray',
   brown: 'darkYellow',
+  cyan: 'cyan',
+  indigo: 'blue',
+  lime: 'green',
 };
 const COLOURS: Record<string, string> = {
   gray: '787774',
@@ -49,6 +53,9 @@ const COLOURS: Record<string, string> = {
   purple: '9065B0',
   pink: 'C14C8A',
   red: 'D44C47',
+  cyan: '1F8A9C',
+  indigo: '4F55C2',
+  lime: '6B8E1A',
 };
 
 const EMU_PER_PIXEL = 9525;
@@ -142,8 +149,12 @@ export function docToDocx(doc: DocNode, options: DocxOptions): Record<string, Ui
     const cx = width * EMU_PER_PIXEL;
     const cy = height * EMU_PER_PIXEL;
     const alt = escape(String(node.attrs?.alt ?? ''));
+    const link = String(node.attrs?.link ?? '');
+    const click = /^(https?:|mailto:)/i.test(link)
+      ? `<a:hlinkClick xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" r:id="${relationOfLink(link)}"/>`
+      : '';
     return paragraph(
-      `<w:r><w:drawing><wp:inline><wp:extent cx="${cx}" cy="${cy}"/><wp:docPr id="${index}" name="Picture ${index}" descr="${alt}"/><a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:nvPicPr><pic:cNvPr id="${index}" name="${pictures[index - 1]!.name}"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip r:embed="rPicture${index}"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="${cx}" cy="${cy}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r>`,
+      `<w:r><w:drawing><wp:inline><wp:extent cx="${cx}" cy="${cy}"/><wp:docPr id="${index}" name="Picture ${index}" descr="${alt}">${click}</wp:docPr><a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:nvPicPr><pic:cNvPr id="${index}" name="${pictures[index - 1]!.name}"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip r:embed="rPicture${index}"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="${cx}" cy="${cy}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r>`,
       undefined,
       node.attrs?.align === 'left'
         ? ''
@@ -185,18 +196,36 @@ export function docToDocx(doc: DocNode, options: DocxOptions): Record<string, Ui
       .join('');
   };
 
+  // a merged cell spans grid columns, and rows by a cell in each row below that carries on the merge
   const table = (node: DocNode): string => {
-    const rows = (node.content ?? [])
-      .map(
-        (row) =>
-          `<w:tr>${(row.content ?? [])
-            .map((cell) => {
-              const inner = (cell.content ?? []).map(block).join('') || '<w:p/>';
-              const header = cell.type === 'tableHeader' ? '<w:shd w:val="clear" w:fill="F1F1EF"/>' : '';
-              return `<w:tc><w:tcPr>${header}</w:tcPr>${inner}</w:tc>`;
-            })
-            .join('')}</w:tr>`,
-      )
+    const { grid, spans } = tableGrid(node);
+    const below = new Map<string, number>();
+    for (const span of spans)
+      for (let r = span.row + 1; r < span.row + span.rows; r++)
+        below.set(`${r}:${span.column}`, span.columns);
+    const gridSpan = (columns: number) => (columns > 1 ? `<w:gridSpan w:val="${columns}"/>` : '');
+    const rows = grid
+      .map((row, r) => {
+        let cells = '';
+        for (let c = 0; c < row.length;) {
+          const cell = row[c];
+          if (cell) {
+            const columns = Math.max(1, Math.floor(Number(cell.attrs?.colspan ?? 1)) || 1);
+            const merged = Number(cell.attrs?.rowspan ?? 1) > 1 ? '<w:vMerge w:val="restart"/>' : '';
+            const inner = (cell.content ?? []).map(block).join('') || '<w:p/>';
+            const header = cell.type === 'tableHeader' ? '<w:shd w:val="clear" w:fill="F1F1EF"/>' : '';
+            cells += `<w:tc><w:tcPr>${gridSpan(columns)}${merged}${header}</w:tcPr>${inner}</w:tc>`;
+            c += columns;
+            continue;
+          }
+          const columns = below.get(`${r}:${c}`);
+          if (columns) {
+            cells += `<w:tc><w:tcPr>${gridSpan(columns)}<w:vMerge/></w:tcPr><w:p/></w:tc>`;
+            c += columns;
+          } else c++;
+        }
+        return `<w:tr>${cells}</w:tr>`;
+      })
       .join('');
     return `<w:tbl><w:tblPr><w:tblStyle w:val="TableGrid"/><w:tblW w:w="5000" w:type="pct"/></w:tblPr>${rows}</w:tbl><w:p/>`;
   };
@@ -230,7 +259,11 @@ export function docToDocx(doc: DocNode, options: DocxOptions): Record<string, Ui
           .map((child) => child.text ?? '')
           .join('')
           .split('\n');
-        return lines.map((line) => paragraph(textRun(line), 'Code')).join('');
+        const caption = String(node.attrs?.caption ?? '').trim();
+        return (
+          lines.map((line) => paragraph(textRun(line), 'Code')).join('') +
+          (caption ? paragraph(textRun(caption, [{ type: 'italic' }])) : '')
+        );
       }
       case 'blockMath':
         return paragraph(
