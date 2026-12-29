@@ -1202,7 +1202,7 @@ function AboutSettings() {
       <div className="settings-about">
         <Logo size={36} />
         <div>
-          <strong>Morrow Custom {desktop?.version ?? __APP_VERSION__}-4</strong>
+          <strong>Morrow Custom {desktop?.version ?? __APP_VERSION__}-5</strong>
           <span>{t('settings.about.description')}</span>
         </div>
       </div>
