@@ -325,6 +325,7 @@ export function tauriBridge(): DesktopBridge | null {
       status: () => invoke('sync_status'),
       enable: (enabled) => invoke('sync_enable', { enabled }),
       setName: (name) => invoke('sync_name', { name }),
+      setFixedAddress: (id, address) => invoke('sync_fixed_address', { id, address }),
       startPairing: () => invoke('sync_start_pairing'),
       stopPairing: () => invoke('sync_stop_pairing'),
       pair: (target, code) => invoke('sync_pair', { target, code }),

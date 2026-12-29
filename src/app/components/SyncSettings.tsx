@@ -13,7 +13,7 @@ import { useCallback, useEffect, useState } from 'react';
 import { commitEditors } from '../editor/commits';
 import { useTranslation } from '../i18n';
 import { copyText, desktop, isMobile } from '../platform/desktop';
-import type { CloudFolder, SyncStatus } from '../platform/desktop';
+import type { CloudFolder, SyncPeer, SyncStatus } from '../platform/desktop';
 import { copyVaultFrom, noteSyncProblem, syncDiagnostics, syncWith } from '../sync';
 import { switchVault } from '../vaults';
 import { getSession } from '../workspace';
@@ -57,6 +57,86 @@ async function openIgnoreFile(): Promise<void> {
   if (!(await vault.exists('.morrowignore').catch(() => false)))
     await vault.apply([{ op: 'write', path: '.morrowignore', text: IGNORE_TEMPLATE }]).catch(() => undefined);
   await vault.reveal('.morrowignore');
+}
+
+function FixedAddress({ peer, refresh }: { peer: SyncPeer; refresh: () => void }) {
+  const { t } = useTranslation();
+  const [draft, setDraft] = useState<string | null>(null);
+  const [error, setError] = useState('');
+  const [saving, setSaving] = useState(false);
+  const close = () => setDraft(null);
+  const save = async () => {
+    if (draft === null || saving || !desktop?.sync) return;
+    setSaving(true);
+    try {
+      if (!(await desktop.sync.setFixedAddress(peer.id, draft.trim()))) {
+        setError(t('settings.sync.invalidAddress'));
+        return;
+      }
+      refresh();
+      close();
+    } catch {
+      setError(t('topBar.saveFailed'));
+    } finally {
+      setSaving(false);
+    }
+  };
+  return (
+    <>
+      <br />
+      <button
+        type="button"
+        className="link-button"
+        onClick={() => {
+          setError('');
+          setDraft(peer.fixedAddress ?? '');
+        }}
+      >
+        {t('settings.sync.fixedAddress')} {peer.fixedAddress}
+      </button>
+      {draft !== null && (
+        <Dialog
+          size="small"
+          title={peer.name}
+          onClose={close}
+          footer={
+            <>
+              <button type="button" className="button" onClick={close}>
+                {t('common.cancel')}
+              </button>
+              <button type="button" className="button primary" disabled={saving} onClick={() => void save()}>
+                {t('common.save')}
+              </button>
+            </>
+          }
+        >
+          <SettingRow
+            stacked
+            label={t('settings.sync.fixedAddress')}
+            help={t('settings.sync.fixedAddressHelp')}
+          >
+            <input
+              className="text-input small"
+              aria-label={t('settings.sync.fixedAddress')}
+              placeholder="100.64.0.1:47610"
+              value={draft}
+              disabled={saving}
+              onChange={(event) => {
+                setError('');
+                setDraft(event.target.value);
+              }}
+              onKeyDown={(event) => event.key === 'Enter' && void save()}
+            />
+          </SettingRow>
+          {error && (
+            <p role="alert" className="field-error">
+              {error}
+            </p>
+          )}
+        </Dialog>
+      )}
+    </>
+  );
 }
 
 export function NetworkSettings() {
@@ -133,6 +213,7 @@ export function NetworkSettings() {
                   ? t('settings.sync.synced', { time: relativeTime(peer.lastSync) })
                   : t('settings.sync.neverSynced')
               }`}
+              <FixedAddress peer={peer} refresh={refresh} />
               {peer.seen && versionWarning(t, status.version, peer.name, peer.version) && (
                 <span className="settings-warning">
                   <TriangleAlert size={13} /> {versionWarning(t, status.version, peer.name, peer.version)}
