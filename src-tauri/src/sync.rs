@@ -185,15 +185,13 @@ fn save_config(config: &Config) -> bool {
         "peers": peers,
     }))
     .unwrap_or_default();
-    if paths::write_atomic_plain(&config_file(), &body).is_err() {
-        return false;
-    }
+    let written = paths::write_atomic_plain(&config_file(), &body);
     #[cfg(unix)]
-    {
+    if written.is_ok() {
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(config_file(), std::fs::Permissions::from_mode(0o600));
     }
-    true
+    written.is_ok()
 }
 
 // ---- encryption: aes-256-gcm with a key only the two paired computers know
