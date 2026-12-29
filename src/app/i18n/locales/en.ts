@@ -406,6 +406,10 @@ export const en = {
         '{name} runs an older Morrow than this device ({mine}). Update both to the same version, or they may not sync.',
       notSeenLately: 'Not seen lately',
       synced: 'synced {time}',
+      fixedAddress: 'Fixed address',
+      fixedAddressHelp:
+        'Enter the other device’s IPv4 address, including the port if needed. Leave blank to find it automatically.',
+      invalidAddress: 'Enter a valid IPv4 address and an optional port from 1 to 65535.',
       neverSynced: 'never synced',
       syncNow: 'Sync now',
       copyVault: 'Copy its vault',

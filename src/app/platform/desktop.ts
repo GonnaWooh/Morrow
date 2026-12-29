@@ -82,6 +82,7 @@ export interface DesktopImportsApi {
 export interface SyncPeer {
   id: string;
   name: string;
+  fixedAddress?: string | null;
   online: boolean;
   reachable: boolean;
   lastSync: number | null;
@@ -113,6 +114,7 @@ export interface DesktopSyncApi {
   status(): Promise<SyncStatus>;
   enable(enabled: boolean): Promise<void>;
   setName(name: string): Promise<void>;
+  setFixedAddress(id: string, address: string): Promise<boolean>;
   startPairing(): Promise<string>;
   stopPairing(): Promise<void>;
   pair(

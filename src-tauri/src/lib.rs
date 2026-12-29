@@ -1572,6 +1572,11 @@ async fn sync_name(name: String) -> Res<()> {
 }
 
 #[tauri::command]
+async fn sync_fixed_address(id: String, address: String) -> Res<bool> {
+    blocking(move || sync::set_fixed_address(&id, &address)).await?
+}
+
+#[tauri::command]
 async fn sync_start_pairing<R: Runtime>(app: AppHandle<R>) -> Res<String> {
     allow_local_network(&app).await;
     blocking(sync::start_pairing).await
@@ -2313,6 +2318,7 @@ pub fn run() {
             sync_status,
             sync_enable,
             sync_name,
+            sync_fixed_address,
             sync_start_pairing,
             sync_stop_pairing,
             sync_pair,
