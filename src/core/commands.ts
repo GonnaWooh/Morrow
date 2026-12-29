@@ -1,13 +1,24 @@
 // every workspace change goes through here, pure and never throwing
-import { validateDoc } from './doc';
+import { isDocEmpty, validateDoc } from './doc';
 import { normalizeExtra, normalizeTag } from './vault/frontmatter';
+import { safeFileName } from './vault/paths';
 import { normalizeDatabase } from './migrations';
-import { emptyDoc, MAX_ICON_LENGTH, MAX_TITLE_LENGTH, newPageMeta, PAGE_KINDS, validCover } from './model';
+import {
+  emptyDoc,
+  isRowTime,
+  isSourceOf,
+  MAX_ICON_LENGTH,
+  MAX_TITLE_LENGTH,
+  newPageMeta,
+  PAGE_KINDS,
+  validCover,
+} from './model';
 import type { DatabaseDef, DocNode, PageId, PageKind, PageMeta, PropValue, WorkspaceState } from './model';
 import { errorMessage, fail, ok } from './result';
 import type { Result } from './result';
 import { setTaskChecked } from './tasks';
 import { childrenOf, descendantsOf, isDescendantOf, isEffectivelyTrashed, livePages } from './tree';
+import { assignUniqueIds, keepUniqueIds, settleUniqueIds } from './uniqueId';
 
 export type Command =
   | {
@@ -78,10 +89,48 @@ export function emptyChanges(): Changes {
 
 export function applyCommand(state: WorkspaceState, command: Command): Result<Applied> {
   try {
-    return dispatch(state, command);
+    const applied = dispatch(state, command);
+    return applied.ok ? ok(settleFolders(applied.value)) : applied;
   } catch (error) {
     return fail(`Unexpected error in ${describe(command)}: ${errorMessage(error)}`);
   }
+}
+
+// nothing is on the page that only a note could hold
+export function canBeFolder(state: WorkspaceState, page: PageMeta): boolean {
+  const doc = state.docs[page.id];
+  return (
+    (page.kind === 'page' || page.kind === 'folder') &&
+    (!doc || isDocEmpty(doc)) &&
+    !page.encrypted &&
+    !page.dailyDate &&
+    !page.cover &&
+    page.tags.length === 0 &&
+    Object.keys(page.properties).length === 0 &&
+    Object.keys(page.extra).length === 0 &&
+    (page.parentId === null || state.pages[page.parentId]?.kind !== 'database')
+  );
+}
+
+// a folder that something is written on becomes a page. one that stays a folder is called what it can be
+// called in the vault, as there is no note to keep another title in
+function settleFolders(applied: Applied): Applied {
+  const { state, changes } = applied;
+  let pages = state.pages;
+  for (const id of new Set([...changes.pages, ...changes.docs])) {
+    const page = state.pages[id];
+    if (page?.kind !== 'folder') continue;
+    const title = page.title && safeFileName(page.title);
+    const settled = !canBeFolder(state, page)
+      ? { ...page, kind: 'page' as const }
+      : title !== page.title
+        ? { ...page, title }
+        : page;
+    if (settled === page) continue;
+    pages = { ...pages, [id]: settled };
+    changes.pages.add(id);
+  }
+  return pages === state.pages ? applied : { state: { ...state, pages }, changes };
 }
 
 function describe(command: unknown): string {
@@ -208,6 +257,8 @@ function dispatch(state: WorkspaceState, command: Command): Result<Applied> {
       if (!page.ok) return page;
       if (!PAGE_KINDS.includes(command.kind)) return fail('Unknown page kind.');
       if (page.value.kind === command.kind) return unchanged(state);
+      if (command.kind === 'folder' && !canBeFolder(state, page.value))
+        return fail('Only an empty page can become a folder.');
       const database =
         command.kind === 'database' ? (page.value.database ?? { properties: [], views: [] }) : null;
       return updatePage(state, { ...page.value, kind: command.kind, database, updatedAt: command.now });
@@ -223,7 +274,18 @@ function dispatch(state: WorkspaceState, command: Command): Result<Applied> {
         else if (validValue(value)) properties[key] = value;
         else return fail('Invalid property value.');
       }
-      return updatePage(state, { ...page.value, properties, updatedAt: command.now });
+      // a row that has no number yet, such as one written in another app, gets one when it is edited
+      const kept = keepUniqueIds(page.value, parentDatabase(state, page.value), properties);
+      return withUniqueIds(
+        updatePage(state, {
+          ...page.value,
+          properties: kept,
+          // setting the values a row already has, such as when a property changes type, is not an edit, so
+          // its last edited time stays
+          updatedAt: sameValues(page.value.properties, kept) ? page.value.updatedAt : command.now,
+        }),
+        [command.id],
+      );
     }
     case 'page.setFields': {
       const page = requirePage(state, command.id);
@@ -237,9 +299,16 @@ function dispatch(state: WorkspaceState, command: Command): Result<Applied> {
           if (!validValue(value)) return fail('Invalid property value.');
           properties[key] = value;
         }
-        next.properties = properties;
+        next.properties = keepUniqueIds(page.value, parentDatabase(state, page.value), properties);
       }
       if (command.extra !== undefined) next.extra = normalizeExtra(command.extra);
+      // putting back what a row already has, such as undoing a type change that kept every value, is not an
+      // edit either, so its last edited time stays
+      if (
+        sameValues(page.value.properties, next.properties) &&
+        JSON.stringify(page.value.extra) === JSON.stringify(next.extra)
+      )
+        next.updatedAt = page.value.updatedAt;
       return updatePage(state, next);
     }
     case 'database.set': {
@@ -248,7 +317,12 @@ function dispatch(state: WorkspaceState, command: Command): Result<Applied> {
       if (page.value.kind !== 'database') return fail('That page is not a database.');
       const database = normalizeDatabase(command.database);
       if (!database) return fail('Invalid database.');
-      return updatePage(state, { ...page.value, database, updatedAt: command.now });
+      const settled = settleUniqueIds(state.pages, command.id, page.value.database, database);
+      return ok(
+        withChanges(state, {
+          pages: [{ ...page.value, database: settled.database, updatedAt: command.now }, ...settled.rows],
+        }),
+      );
     }
     default: {
       const unknown: never = command;
@@ -286,7 +360,9 @@ function createPage(
   });
   const siblings = childrenOf(state.pages, command.parentId);
   const placed = placeAmong(siblings, page, command.index);
-  return setDocs(withChanges(state, { pages: placed }), { [page.id]: doc.value });
+  // a new row gets the next number whatever it was given, so a copied or repeated row never shares one
+  const applied = withUniqueIds(ok(withChanges(state, { pages: placed })), [page.id], () => true);
+  return applied.ok ? setDocs(applied.value, { [page.id]: doc.value }) : applied;
 }
 
 function movePage(
@@ -304,7 +380,21 @@ function movePage(
     return fail('A page cannot be moved inside one of its own subpages.');
   }
   const siblings = childrenOf(state.pages, parentId).filter((sibling) => sibling.id !== id);
-  return ok(withChanges(state, { pages: placeAmong(siblings, { ...page.value, parentId }, index) }));
+  const moved = ok(withChanges(state, { pages: placeAmong(siblings, { ...page.value, parentId }, index) }));
+  // a page coming into a database from elsewhere gets a new number, as the one it had was another's
+  return page.value.parentId === parentId ? moved : withUniqueIds(moved, [id], () => true);
+}
+
+// the times a row came with are its own, a copy of it is made and edited now
+function withoutTimes(
+  properties: Record<string, PropValue>,
+  database: DatabaseDef | null | undefined,
+): Record<string, PropValue> {
+  const times = database?.properties.filter((prop) => isRowTime(prop.type) && prop.id in properties) ?? [];
+  if (!times.length) return properties;
+  const kept = { ...properties };
+  for (const prop of times) delete kept[prop.id];
+  return kept;
 }
 
 function duplicatePage(
@@ -323,6 +413,7 @@ function duplicatePage(
     kind: 'page',
     dailyDate: null,
     favorite: false,
+    properties: withoutTimes(source.properties, parentDatabase(state, source)),
     createdAt: command.now,
     updatedAt: command.now,
     lastOpenedAt: null,
@@ -330,7 +421,13 @@ function duplicatePage(
   };
   const index = siblings.findIndex((sibling) => sibling.id === source.id) + 1;
   const doc = state.docs[source.id] ?? emptyDoc();
-  return setDocs(withChanges(state, { pages: placeAmong(siblings, copy, index) }), {
+  const applied = withUniqueIds(
+    ok(withChanges(state, { pages: placeAmong(siblings, copy, index) })),
+    [copy.id],
+    () => true,
+  );
+  if (!applied.ok) return applied;
+  return setDocs(applied.value, {
     [copy.id]: JSON.parse(JSON.stringify(doc)) as DocNode,
   });
 }
@@ -344,7 +441,7 @@ function restorePage(state: WorkspaceState, id: PageId): Result<Applied> {
     restored.parentId = null;
   }
   const siblings = childrenOf(state.pages, restored.parentId).filter((sibling) => sibling.id !== id);
-  return ok(withChanges(state, { pages: placeAmong(siblings, restored, undefined) }));
+  return withUniqueIds(ok(withChanges(state, { pages: placeAmong(siblings, restored, undefined) })), [id]);
 }
 
 function insertPages(
@@ -373,7 +470,17 @@ function insertPages(
     if (!doc.ok) return fail(`Page ${id}: ${doc.error}`);
     validDocs[id] = doc.value;
   }
-  return setDocs(withChanges(state, { pages: [...incoming.values()] }), validDocs);
+  // rows coming into a database that is already here get new numbers, rows of a database that comes with
+  // them keep theirs
+  const applied = withUniqueIds(
+    ok(withChanges(state, { pages: [...incoming.values()] })),
+    [...incoming.keys()],
+    (id) => {
+      const parentId = incoming.get(id)?.parentId;
+      return !!parentId && !incoming.has(parentId);
+    },
+  );
+  return applied.ok ? setDocs(applied.value, validDocs) : applied;
 }
 
 function removePages(state: WorkspaceState, ids: PageId[]): Result<Applied> {
@@ -416,8 +523,42 @@ function requirePage(state: WorkspaceState, id: PageId): Result<PageMeta> {
   return page ? ok(page) : fail('That page no longer exists.');
 }
 
+function parentDatabase(state: WorkspaceState, page: PageMeta): DatabaseDef | null {
+  const parent = page.parentId ? state.pages[page.parentId] : undefined;
+  return parent?.kind === 'database' && !isSourceOf(parent.database, page.id)
+    ? (parent.database ?? null)
+    : null;
+}
+
+// gives the rows among ids the unique ids they need, see core/uniqueId, adding the rows and databases that
+// change to what the command changed
+function withUniqueIds(
+  result: Result<Applied>,
+  ids: PageId[],
+  fresh: (id: PageId) => boolean = () => false,
+): Result<Applied> {
+  if (!result.ok) return result;
+  const { state, changes } = result.value;
+  const updated = assignUniqueIds(state.pages, ids, fresh);
+  if (updated.length === 0) return result;
+  const pages = { ...state.pages };
+  for (const page of updated) {
+    pages[page.id] = page;
+    changes.pages.add(page.id);
+  }
+  return ok({ state: { pages, docs: state.docs }, changes });
+}
+
 function updatePage(state: WorkspaceState, page: PageMeta): Result<Applied> {
   return ok(withChanges(state, { pages: [page] }));
+}
+
+function sameValues(a: Record<string, PropValue>, b: Record<string, PropValue>): boolean {
+  const keys = Object.keys(a);
+  return (
+    keys.length === Object.keys(b).length &&
+    keys.every((key) => key in b && JSON.stringify(a[key]) === JSON.stringify(b[key]))
+  );
 }
 
 function unchanged(state: WorkspaceState): Result<Applied> {

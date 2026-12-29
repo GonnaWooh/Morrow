@@ -8,7 +8,7 @@ import { encodePathForUrl } from '../core/vault/paths';
 import { movedPath } from '../core/vault/plan';
 import type { FolderMoves } from '../core/vault/plan';
 import { nativeFileUrl } from '../app/platform/desktop';
-import type { ExternalPatch, FilePlace, StoredFile } from './repository';
+import type { ExternalPatch, FilePlace, NewFile, StoredFile } from './repository';
 import type { SaveStatus } from './saveQueue';
 import type {
   CommandErrorPayload,
@@ -422,13 +422,13 @@ export class RemoteWorkspaceSession implements SessionLike {
     return this.rpc<void>('writeMeta', [name, text]);
   }
 
-  async addFiles(files: StoredFile[], place?: FilePlace): Promise<Result<FileMeta[]>> {
+  async addFiles(files: NewFile[], place?: FilePlace): Promise<Result<FileMeta[]>> {
     try {
       const items = await Promise.all(
-        files.map(async (file) => ({
-          meta: file.meta,
-          blobId: await this.transport.stashBlob(file.data),
-        })),
+        files.map(async (file) => {
+          if (!('data' in file)) throw new Error('Archive imports run in the main window.');
+          return { meta: file.meta, blobId: await this.transport.stashBlob(file.data) };
+        }),
       );
       return await this.rpc<Result<FileMeta[]>>('addFiles', [items, place]);
     } catch (error) {

@@ -1,10 +1,12 @@
 import { describe, expect, it, vi } from 'vitest';
+import { emptyDoc } from '../core/model';
 import { canvasFromDoc } from '../core/canvas';
 import type { Command } from '../core/commands';
 import { fileIdsInDoc } from '../core/doc';
 import { referencedFileIds } from '../core/portability';
 import type { DocNode, PageId } from '../core/model';
 import { sampleCommands } from '../core/sample';
+import { childrenOf } from '../core/tree';
 import { MemoryVault } from './memoryVault';
 import { WorkspaceSession } from './session';
 import { VaultRepository } from './vaultRepository';
@@ -50,6 +52,121 @@ const OBSIDIAN = {
   }),
   '.obsidian/app.json': '{}',
 };
+
+describe('folders', () => {
+  it('are folders in the vault, without a note', async () => {
+    const vault = new MemoryVault({
+      'Recipes/Soup.md': 'Hot\n',
+      'Books.md': '---\nkind: database\n---\n',
+      'Books/Dune/Notes.md': 'x\n',
+    });
+    const session = await open(vault);
+    const pages = () => session.getState().pages;
+    expect(pages()[idOf(session, 'Recipes')]!.kind).toBe('folder');
+    // a row of a database is a row
+    expect(pages()[idOf(session, 'Dune')]!.kind).toBe('page');
+
+    const now = Date.now();
+    await run(session, {
+      type: 'page.create',
+      id: 'work',
+      parentId: null,
+      title: 'Work: 2026',
+      kind: 'folder',
+      now,
+    });
+    expect(pages()['work']).toMatchObject({ kind: 'folder', title: 'Work 2026' });
+    expect(vault.dirs.has('Work 2026')).toBe(true);
+    expect(vault.paths()).not.toContain('Work 2026.md');
+
+    await run(session, { type: 'page.create', id: 'plan', parentId: 'work', title: 'Plan', now });
+    await run(session, { type: 'page.rename', id: 'work', title: 'Job', now });
+    expect(vault.paths()).toContain('Job/Plan.md');
+    expect(vault.paths()).not.toContain('Job.md');
+
+    // icons are kept beside the folder, and all of it is there the next time
+    await run(session, { type: 'page.setIcon', id: 'work', icon: '💼', now });
+    const again = await open(vault);
+    expect(again.getState().pages['work']).toMatchObject({ kind: 'folder', title: 'Job', icon: '💼' });
+  });
+
+  it('become a page once something is written on them, and an empty page a folder', async () => {
+    const vault = new MemoryVault({ 'Recipes/Soup.md': 'Hot\n' });
+    const session = await open(vault);
+    const id = idOf(session, 'Recipes');
+    const now = Date.now();
+    const kind = () => session.getState().pages[id]!.kind;
+    await run(session, { type: 'page.setDoc', id, doc: doc('For winter'), now });
+    expect(kind()).toBe('page');
+    expect(vault.text('Recipes.md')).toContain('For winter');
+    expect(session.execute({ type: 'page.setKind', id, kind: 'folder', now }).ok).toBe(false);
+    await run(session, { type: 'page.setDoc', id, doc: emptyDoc(), now });
+    await run(session, { type: 'page.setKind', id, kind: 'folder', now });
+    expect(vault.paths()).toEqual(['Recipes/Soup.md']);
+    await run(session, { type: 'page.setKind', id, kind: 'page', now });
+    expect(vault.paths()).toContain('Recipes.md');
+    await run(session, { type: 'page.setKind', id, kind: 'folder', now });
+    await run(session, { type: 'page.setTags', id, tags: ['food'], now });
+    expect(kind()).toBe('page');
+    expect(vault.text('Recipes.md')).toContain('food');
+  });
+});
+
+describe('files whose names are not their titles', () => {
+  // the letter é, and an e with an accent after it, the way a mac may spell a file's name
+  const nfc = 'Caf\u00e9';
+  const nfd = 'Cafe\u0301';
+
+  it('opens a note whose name spells its accents another way than its title', async () => {
+    const files = {
+      [`${nfd}.md`]: `---\ntitle: ${nfc}\n---\nHello\n`,
+      [`${nfd}/Menu.md`]: 'Coffee\n',
+      'Links.md': `See [[${nfc}]].\n`,
+    };
+    const vault = new MemoryVault(files);
+    const session = await open(vault);
+    await session.flush();
+    expect(vault.paths()).toEqual(Object.keys(files).sort());
+    for (const [path, text] of Object.entries(files)) expect(vault.text(path)).toBe(text);
+    expect(session.getState().pages[idOf(session, 'Menu')]!.parentId).toBe(idOf(session, nfc));
+    // editing one keeps its name too
+    await run(session, { type: 'page.setDoc', id: idOf(session, nfc), doc: doc('Bye'), now: Date.now() });
+    expect(vault.paths()).toEqual(Object.keys(files).sort());
+    expect(vault.text(`${nfd}.md`)).toContain('Bye');
+  });
+
+  // the personal registry uses normalized keys, so both files would claim the same entry
+  it.each(['Café', '한글'])('leaves both spellings of %s untouched on a name collision', async (name) => {
+    const first = name + '.md';
+    const second = first.normalize('NFD');
+    const vault = new MemoryVault({ [first]: 'One\n', [second]: 'Two\n' });
+    await expect(open(vault)).rejects.toThrow(/equivalent names/);
+    expect(vault.files.size).toBe(2);
+    expect(vault.text(first)).toBe('One\n');
+    expect(vault.text(second)).toBe('Two\n');
+  });
+
+  it('leaves the names other apps gave until the title is changed here', async () => {
+    const vault = new MemoryVault({
+      'Clips/apnews.md': '---\ntitle: "Storms | AP News"\n---\nWords\n',
+      'Clips/Storms AP News.md': '---\ntitle: apnews\n---\nOther words\n',
+      'Archive.md': 'Old things\n',
+    });
+    const before = vault.paths();
+    const session = await open(vault);
+    await session.flush();
+    expect(vault.paths()).toEqual(before);
+    const clip = idOf(session, 'Storms | AP News');
+    await run(session, { type: 'page.setDoc', id: clip, doc: doc('New words'), now: Date.now() });
+    expect(vault.paths()).toEqual(before);
+    // the name goes along to another folder
+    await run(session, { type: 'page.move', id: clip, parentId: idOf(session, 'Archive'), index: 0 });
+    expect(vault.paths()).toContain('Archive/apnews.md');
+    await run(session, { type: 'page.rename', id: clip, title: 'Weather', now: Date.now() });
+    expect(vault.paths()).toContain('Archive/Weather.md');
+    expect(vault.text('Clips/Storms AP News.md')).toContain('Other words');
+  });
+});
 
 describe('opening a folder of markdown files', () => {
   it('reads pages, folders, links, images and canvases', async () => {
@@ -98,6 +215,20 @@ describe('opening a folder of markdown files', () => {
     expect(text).toContain('icon: 📝');
     expect(text).toContain('cssclasses: wide');
     await session.close();
+  });
+
+  it('writes the link of a picture again when the page it opens is renamed or moved', async () => {
+    const vault = new MemoryVault({
+      'Trips/Album.md': 'Before\n\n[![Map|200](https://a.example/m.png)](Plan.md)\n',
+      'Plan.md': 'Go\n',
+    });
+    const session = await open(vault);
+    await run(session, { type: 'page.rename', id: idOf(session, 'Plan'), title: 'Big plan', now: 5 });
+    const written = '[![Map|200](https://a.example/m.png)](<Big plan.md>)';
+    expect(vault.text('Trips/Album.md')).toContain(written);
+    const again = await open(vault);
+    const album = again.getState().docs[idOf(again, 'Album')]!;
+    expect(album.content![1]!.attrs!.link).toBe(`#/page/${idOf(again, 'Big plan')}`);
   });
 
   it('renames the file and updates links in other files without touching the rest of them', async () => {
@@ -159,6 +290,25 @@ describe('opening a folder of markdown files', () => {
     const reopened = await open(vault);
     expect(reopened.getState().pages[ideas]).toMatchObject({ favorite: true, order: 0 });
     await reopened.close();
+    await session.close();
+  });
+
+  it('opens folders above loose pages whatever order the registry remembered', async () => {
+    const vault = new MemoryVault({
+      'Loose.md': 'loose\n',
+      'Folder.md': 'folder\n',
+      'Folder/Child.md': 'child\n',
+      '.morrow/workspace.json': JSON.stringify({
+        version: 1,
+        pages: {
+          'Loose.md': { id: 'loose', created: 1, order: 0 },
+          'Folder.md': { id: 'folder', created: 2, order: 1 },
+          'Folder/Child.md': { id: 'child', created: 3, order: 0 },
+        },
+      }),
+    });
+    const session = await open(vault);
+    expect(childrenOf(session.getState().pages, null).map((page) => page.title)).toEqual(['Folder', 'Loose']);
     await session.close();
   });
 
@@ -530,6 +680,102 @@ describe('databases and journals in files', () => {
     await reopened.close();
   });
 
+  it('saves unique ids as they show and the next number in the database, without rewriting other rows', async () => {
+    const vault = new MemoryVault();
+    const session = await open(vault);
+    const database = {
+      properties: [{ id: 'code', name: 'ID', type: 'uniqueId' as const, options: [], prefix: 'BUG' }],
+      views: [],
+    };
+    await run(session, {
+      type: 'page.create',
+      id: 'db',
+      parentId: null,
+      now: 1,
+      title: 'Bugs',
+      kind: 'database',
+      database,
+    });
+    await run(session, { type: 'page.create', id: 'a', parentId: 'db', now: 2, title: 'Crash' });
+    await run(session, { type: 'page.create', id: 'b', parentId: 'db', now: 3, title: 'Typo' });
+    expect(vault.text('Bugs/Crash.md')).toBe('---\nID: BUG-1\n---\n');
+    expect(vault.text('Bugs/Typo.md')).toBe('---\nID: BUG-2\n---\n');
+    expect(vault.text('Bugs.md')).toContain('nextNumber: 3');
+
+    // a new row writes itself and the database's count, the other rows' files are left alone
+    const written: string[] = [];
+    const apply = vault.apply.bind(vault);
+    vault.apply = async (ops) => {
+      for (const op of ops) if ('path' in op) written.push(op.path);
+      return apply(ops);
+    };
+    await run(session, { type: 'page.trash', id: 'b', now: 4 });
+    await run(session, { type: 'page.deleteForever', id: 'b' });
+    written.length = 0;
+    await run(session, { type: 'page.create', id: 'c', parentId: 'db', now: 5, title: 'Slow' });
+    expect(written.filter((path) => path.endsWith('.md')).sort()).toEqual(['Bugs.md', 'Bugs/Slow.md']);
+    expect(vault.text('Bugs/Slow.md')).toBe('---\nID: BUG-3\n---\n');
+    await session.close();
+
+    // the count comes back from the file, so a deleted row's number is not given again
+    const reopened = await open(vault);
+    expect(reopened.getState().pages.c!.properties.code).toBe(3);
+    await run(reopened, { type: 'page.trash', id: 'c', now: 6 });
+    await run(reopened, { type: 'page.deleteForever', id: 'c' });
+    await run(reopened, { type: 'page.create', id: 'd', parentId: 'db', now: 7, title: 'Leak' });
+    expect(vault.text('Bugs/Leak.md')).toBe('---\nID: BUG-4\n---\n');
+
+    // a new prefix is written into every row
+    const current = reopened.getState().pages.db!.database!;
+    await run(reopened, {
+      type: 'database.set',
+      id: 'db',
+      database: { ...current, properties: [{ ...current.properties[0]!, prefix: 'ISSUE' }] },
+      now: 8,
+    });
+    expect(vault.text('Bugs/Crash.md')).toBe('---\nID: ISSUE-1\n---\n');
+    await reopened.close();
+  });
+
+  it('keeps created and edited times out of row files, leaving a key of the same name alone', async () => {
+    const vault = new MemoryVault();
+    const session = await open(vault);
+    await run(session, {
+      type: 'page.create',
+      id: 'db',
+      parentId: null,
+      now: 1,
+      title: 'Bugs',
+      kind: 'database',
+      database: {
+        properties: [
+          { id: 'made', name: 'Created', type: 'createdTime', options: [] },
+          { id: 'changed', name: 'Edited', type: 'editedTime', options: [] },
+          { id: 'notes', name: 'Notes', type: 'text', options: [] },
+        ],
+        views: [],
+      },
+    });
+    await run(session, { type: 'page.create', id: 'a', parentId: 'db', now: 2, title: 'Crash' });
+    await run(session, { type: 'page.setProperties', id: 'a', values: { notes: 'hi' }, now: 3 });
+    expect(vault.text('Bugs/Crash.md')).toBe('---\nNotes: hi\n---\n');
+    expect(vault.text('Bugs.md')).toContain('type: createdTime');
+    expect(vault.text('Bugs.md')).toContain('type: editedTime');
+    await session.close();
+
+    // another app wrote a key called Created, it stays as it was when the row is edited in morrow
+    vault.external({ 'Bugs/Crash.md': '---\nCreated: 2020-01-01\nNotes: hi\n---\n' });
+    const reopened = await open(vault);
+    const database = reopened.getState().pages.db!.database!;
+    expect(database.properties.map((prop) => prop.type)).toEqual(['createdTime', 'editedTime', 'text']);
+    // the created time is still the one morrow kept, not the key or the file's
+    expect(reopened.getState().pages.a!.createdAt).toBe(2);
+    await run(reopened, { type: 'page.setProperties', id: 'a', values: { notes: 'bye' }, now: 9 });
+    expect(vault.text('Bugs/Crash.md')).toBe('---\nCreated: 2020-01-01\nNotes: bye\n---\n');
+    expect(reopened.getState().pages.a!.updatedAt).toBe(9);
+    await reopened.close();
+  });
+
   it('names daily notes by date and titles them in words', async () => {
     const vault = new MemoryVault({
       'Journal.md': '---\nkind: journal\n---\n',
@@ -633,6 +879,37 @@ describe('where new pictures and files go', () => {
     data: new TextEncoder().encode('PNG').buffer as ArrayBuffer,
   });
 
+  it('has a file too large to hold written where it goes, and forgets one that could not be', async () => {
+    const vault = new MemoryVault({ 'Top.md': 't\n', 'attachments/clip.mp4': 'here already' });
+    const repository = new VaultRepository(vault, newId);
+    const opened = await WorkspaceSession.open(repository, { delayMs: 0 });
+    if (!opened.ok) throw new Error(opened.error);
+    const { meta } = png('clip.mp4');
+    const asked: string[] = [];
+    const write = async (path: string) => {
+      asked.push(path);
+      if (asked.length === 2) return false;
+      await vault.createFile(path, new ArrayBuffer(2));
+      return true;
+    };
+    const stored = await opened.value.addFiles([
+      { meta, write },
+      { meta, write },
+      { meta, write },
+    ]);
+    // each has a name of its own before any of them is there
+    expect(asked).toEqual(['attachments/clip 2.mp4', 'attachments/clip 3.mp4', 'attachments/clip 4.mp4']);
+    expect(stored).toMatchObject({ ok: true, value: asked.map((id) => ({ id })) });
+    // the name of the one that could not be written is free again
+    const [next] = await repository.putFiles([png('clip.mp4')]);
+    expect(next!.id).toBe('attachments/clip 3.mp4');
+    const failed = await opened.value.addFiles([
+      { meta, write: () => Promise.reject(new Error('disk full')) },
+    ]);
+    expect(failed).toEqual({ ok: false, error: 'The file could not be saved: disk full' });
+    await opened.value.close();
+  });
+
   it('puts them beside the note, in a folder for the note, or in the vault folder', async () => {
     const vault = new MemoryVault({ 'Recipes.md': 'r\n', 'Recipes/Quince Syrup.md': 'q\n', 'Top.md': 't\n' });
     const repository = new VaultRepository(vault, newId);
@@ -699,6 +976,52 @@ describe('where new pictures and files go', () => {
     await session.close();
   });
 
+  it('keeps the files of a files property in a row working when their folder is renamed with its page', async () => {
+    const vault = new MemoryVault({
+      'Recipes.md': 'All recipes\n',
+      'Recipes/attachments/x.png': 'PNG',
+      'Recipes/attachments/menu.pdf': 'PDF',
+    });
+    const session = await open(vault);
+    const database = {
+      properties: [{ id: 'files', name: 'Files', type: 'files' as const, options: [] }],
+      views: [],
+    };
+    await run(session, {
+      type: 'page.create',
+      id: 'db',
+      parentId: null,
+      now: 1,
+      title: 'Dishes',
+      kind: 'database',
+    });
+    await run(session, { type: 'database.set', id: 'db', database, now: 2 });
+    await run(session, { type: 'page.create', id: 'row', parentId: 'db', now: 3, title: 'Tart' });
+    // put in with the pdf first, and kept in that order
+    await run(session, {
+      type: 'page.setProperties',
+      id: 'row',
+      values: { files: ['Recipes/attachments/menu.pdf', 'Recipes/attachments/x.png'] },
+      now: 4,
+    });
+    expect(vault.text('Dishes/Tart.md')).toBe(
+      '---\nFiles:\n  - "[[Recipes/attachments/menu.pdf]]"\n  - "[[Recipes/attachments/x.png]]"\n---\n',
+    );
+    await run(session, { type: 'page.rename', id: idOf(session, 'Recipes'), title: 'Cooking', now: 5 });
+    expect(vault.text('Cooking/attachments/x.png')).toBe('PNG');
+    // the row points at where its files went, still in its order
+    expect(vault.text('Dishes/Tart.md')).toBe(
+      '---\nFiles:\n  - "[[Cooking/attachments/menu.pdf]]"\n  - "[[Cooking/attachments/x.png]]"\n---\n',
+    );
+    const reopened = await open(vault);
+    expect(reopened.getState().pages.row!.properties.files).toEqual([
+      'Cooking/attachments/menu.pdf',
+      'Cooking/attachments/x.png',
+    ]);
+    await session.close();
+    await reopened.close();
+  });
+
   it('never makes a page of a folder of pictures beside notes, even an empty one', async () => {
     const vault = new MemoryVault({ 'Recipes.md': 'r\n', 'Recipes/Quince.md': 'q\n' });
     vault.dirs.add('Recipes/attachments');
@@ -754,12 +1077,6 @@ it('keeps registry ids and physical spellings across normalized folder and file 
   expect(vault.text(file)).toContain('updated');
   expect(vault.paths()).toEqual(before);
   expect(JSON.parse(vault.text('.morrow/workspace.json')!).pages['한글/자료.md'].id).toBe('child');
-});
-
-it('rejects two distinct files with equivalent Unicode names before writing', async () => {
-  const vault = new MemoryVault({ '한글.md': 'a', ['한글.md'.normalize('NFD')]: 'b' });
-  await expect(open(vault)).rejects.toThrow(/equivalent names/);
-  expect(vault.files.size).toBe(2);
 });
 
 it('resolves wiki attachments as local links without turning them into embeds', async () => {

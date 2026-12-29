@@ -35,6 +35,10 @@ export interface StoredFile {
   data: ArrayBuffer;
 }
 
+// a file to be stored: its bytes, or what writes them at the path storage picks, for one too large to hold. that
+// answers false when there was nothing it could write
+export type NewFile = StoredFile | { meta: FileMeta; write: (path: string) => Promise<boolean> };
+
 export interface FilePlace {
   pageId: PageId | null;
   layout: AttachmentLayout;
@@ -47,7 +51,7 @@ export interface WorkspaceRepository {
   markInitialized(): Promise<void>;
   // stores files and returns their metadata, the ids may differ from the ones passed in. storage that
   // keeps files beside notes puts them where the layout says for the page they were added to
-  putFiles(files: StoredFile[], place?: FilePlace): Promise<FileMeta[]>;
+  putFiles(files: NewFile[], place?: FilePlace): Promise<FileMeta[]>;
   // where a file is now, for one whose folder was renamed along with a page since it was read
   currentFileId?(id: FileId): FileId;
   // snapshot of folder renames for secondary windows resolving file urls
@@ -178,9 +182,12 @@ class IndexedDbRepository implements WorkspaceRepository {
     await this.db.put('meta', true, 'initialized');
   }
 
-  async putFiles(files: StoredFile[]): Promise<FileMeta[]> {
+  async putFiles(files: NewFile[]): Promise<FileMeta[]> {
     const tx = this.db.transaction('files', 'readwrite');
-    await Promise.all([...files.map((file) => tx.store.put({ ...file.meta, data: file.data })), tx.done]);
+    await Promise.all([
+      ...files.flatMap((file) => ('data' in file ? [tx.store.put({ ...file.meta, data: file.data })] : [])),
+      tx.done,
+    ]);
     return files.map((file) => file.meta);
   }
 

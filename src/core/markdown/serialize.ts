@@ -1,3 +1,5 @@
+import { commentOf, commentTag } from '../comments';
+import { pageIdFromHref } from '../links';
 import { REPEAT_MARK } from '../repeat';
 import { basename } from '../vault/paths';
 import { wikiFileOf } from '../vault/wikiFile';
@@ -12,9 +14,14 @@ export interface SerializeOptions {
   linkTarget?: (id: PageId) => string | null;
   // relative path an exported file is written to, null when it is not exported
   filePath?: (fileId: string, wiki?: WikiFile) => string | null;
+  // words copied for other apps to paste. lines break where they break and nothing is written as html or in
+  // comments, which a file keeps so the page comes back the same, but would show as they are elsewhere
+  plain?: boolean;
 }
 
-const MARK_ORDER = ['link', 'bold', 'italic', 'strike', 'underline', 'highlight', 'textColor'];
+const MARK_ORDER = ['comment', 'link', 'bold', 'italic', 'strike', 'underline', 'highlight', 'textColor'];
+// marks markdown has nothing for, written as html tags
+const HTML_MARKS = new Set(['comment', 'underline', 'highlight', 'textColor']);
 const hexOf = (palette: Record<ColorName, string>, mark: DocMark) =>
   typeof mark.attrs?.color === 'string' ? (palette[mark.attrs.color as ColorName] ?? null) : null;
 const MARK_OPEN: Record<string, (mark: DocMark) => string> = {
@@ -37,6 +44,7 @@ const MARK_CLOSE: Record<string, (mark: DocMark) => string> = {
   underline: () => '</u>',
   highlight: (mark) => (hexOf(BACKGROUND_HEX, mark) ? '</mark>' : '=='),
   textColor: () => '</span>',
+  comment: () => '</span>',
 };
 
 export function docToMarkdown(doc: DocNode, options: SerializeOptions = {}): string {
@@ -60,15 +68,29 @@ function blocks(nodes: DocNode[], options: SerializeOptions): string {
   let last = nodes.length - 1;
   while (last >= 0 && isEmptyParagraph(nodes[last])) last--;
   const parts: string[] = [];
+  const turned = otherMarkers(nodes);
+  let gap = '';
   for (const node of nodes.slice(0, last + 1)) {
-    const text = isEmptyParagraph(node) ? '<br>' : block(node, options);
+    if (options.plain && isEmptyParagraph(node)) {
+      gap += '\n';
+      continue;
+    }
+    const text = isEmptyParagraph(node) ? '<br>' : block(node, options, turned.has(node));
     if (text === null) continue;
+    if (options.plain) {
+      parts.push(gap + text);
+      gap = '';
+      continue;
+    }
     const background = blockBackground(node);
     const notes = [
       ...(background ? [BACKGROUND_COMMENT(background)] : []),
       ...(node.type === 'orderedList' && node.attrs?.type === 'a' ? [LETTERS_COMMENT] : []),
       ...(node.type === 'paragraph' && node.attrs?.embedTitle === false ? [EMBED_TITLE_COMMENT] : []),
       ...(node.type === 'codeBlock' && node.attrs?.preview === true ? [PREVIEW_COMMENT] : []),
+      ...(node.type === 'codeBlock' && String(node.attrs?.caption ?? '').trim()
+        ? [CAPTION_COMMENT(String(node.attrs!.caption))]
+        : []),
       ...(node.type === 'blockquote' && node.attrs?.size === 'large' ? [LARGE_QUOTE_COMMENT] : []),
       ...(node.type === 'image' && (node.attrs?.align === 'left' || node.attrs?.align === 'right')
         ? [ALIGN_COMMENT(String(node.attrs.align))]
@@ -84,13 +106,26 @@ function blocks(nodes: DocNode[], options: SerializeOptions): string {
   return parts.join('\n\n');
 }
 
-function block(node: DocNode, options: SerializeOptions): string | null {
+// a block something links to has its ^id after it, on the same line
+function withBlockId(text: string, node: DocNode, options: SerializeOptions): string {
+  const id = options.plain ? null : node.attrs?.blockId;
+  return typeof id === 'string' && /^[A-Za-z0-9-]{1,64}$/.test(id) && text ? `${text} ^${id}` : text;
+}
+
+// a picture that opens a page or a website when clicked is written inside a link, [![alt](picture)](link)
+function pictureLink(picture: string, node: DocNode, options: SerializeOptions): string {
+  const link = typeof node.attrs?.link === 'string' ? node.attrs.link : '';
+  if (!link) return picture;
+  const page = pageIdFromHref(link);
+  if (!page) return `[${picture}](${formatHref(link)})`;
+  const name = options.linkTarget?.(page) ?? options.titleOf?.(page);
+  return name ? `[${picture}](${formatHref(/\.canvas$/i.test(name) ? name : `${name}.md`)})` : picture;
+}
+
+function block(node: DocNode, options: SerializeOptions, turned = false): string | null {
   switch (node.type) {
-    case 'paragraph': {
-      const text = escapeLineStart(inline(node.content ?? [], options));
-      const id = node.attrs?.blockId;
-      return typeof id === 'string' && /^[A-Za-z0-9-]{1,64}$/.test(id) && text ? `${text} ^${id}` : text;
-    }
+    case 'paragraph':
+      return withBlockId(escapeLineStart(inline(node.content ?? [], options)), node, options);
     case 'heading': {
       const level = clampLevel(node.attrs?.level);
       return `${'#'.repeat(level)} ${inline(node.content ?? [], options)}`;
@@ -98,13 +133,17 @@ function block(node: DocNode, options: SerializeOptions): string | null {
     case 'blockquote':
       return prefixLines(blocks(node.content ?? [], options), '> ', '>');
     case 'bulletList':
-      return listItems(node, () => '- ', options);
+      return listItems(node, () => (turned ? '* ' : '- '), options);
     case 'orderedList': {
       const start = typeof node.attrs?.start === 'number' ? Math.max(0, Math.floor(node.attrs.start)) : 1;
-      return listItems(node, (index) => `${start + index}. `, options);
+      return listItems(node, (index) => `${start + index}${turned ? ')' : '.'} `, options);
     }
     case 'taskList':
-      return listItems(node, (_index, item) => (item.attrs?.checked === true ? '- [x] ' : '- [ ] '), options);
+      return listItems(
+        node,
+        (_index, item) => `${turned ? '*' : '-'} ${item.attrs?.checked === true ? '[x]' : '[ ]'} `,
+        options,
+      );
     case 'codeBlock': {
       const code = (node.content ?? []).map((child) => child.text ?? '').join('');
       const fence = '`'.repeat(Math.max(3, longestRun(code, '`') + 1));
@@ -120,8 +159,12 @@ function block(node: DocNode, options: SerializeOptions): string | null {
     case 'webEmbed': {
       // the way obsidian shows a website in a note
       const src = String(node.attrs?.src ?? '').replace(/"/g, '%22');
-      const height = Number(node.attrs?.height);
-      return `<iframe src="${src}"${Number.isFinite(height) && height > 0 ? ` height="${Math.round(height)}"` : ''}></iframe>`;
+      if (options.plain) return src;
+      const size = (name: 'width' | 'height') => {
+        const value = Number(node.attrs?.[name]);
+        return Number.isFinite(value) && value > 0 ? ` ${name}="${Math.round(value)}"` : '';
+      };
+      return `<iframe src="${src}"${size('width')}${size('height')}${node.attrs?.clean === true ? ' data-clean' : ''}></iframe>`;
     }
     case 'bookmark': {
       // a link on a line of its own, its description kept in the comment above so it shows without going
@@ -132,7 +175,8 @@ function block(node: DocNode, options: SerializeOptions): string | null {
         .trim();
       const title =
         escapeText(String(node.attrs?.title ?? '').replace(/[[\]]/g, '')) || String(node.attrs?.href ?? '');
-      return `${BOOKMARK_COMMENT(description)}\n[${title}](${formatHref(String(node.attrs?.href ?? ''))})`;
+      const link = `[${title}](${formatHref(String(node.attrs?.href ?? ''))})`;
+      return options.plain ? link : `${BOOKMARK_COMMENT(description)}\n${link}`;
     }
     case 'table':
       return table(node, options);
@@ -149,14 +193,16 @@ function block(node: DocNode, options: SerializeOptions): string | null {
         .replace(/\s+/g, ' ')
         .trim()
         .replace(/["\\]/g, '\\$&');
-      return src
+      const picture = src
         ? `![${label}](${formatHref(src)}${caption ? ` "${caption}"` : ''})`
         : `*[image${alt ? `: ${alt}` : ''}]*`;
+      return withBlockId(pictureLink(picture, node, options), node, options);
     }
     case 'fileAttachment': {
       const name = escapeText(String(node.attrs?.name ?? 'file'));
       const target = options.filePath?.(String(node.attrs?.fileId ?? ''));
-      return target ? `[${name}](${formatHref(target)})` : `*[attachment: ${name}]*`;
+      const file = target ? `[${name}](${formatHref(target)})` : `*[attachment: ${name}]*`;
+      return withBlockId(file, node, options);
     }
     case 'callout': {
       const kind =
@@ -168,6 +214,7 @@ function block(node: DocNode, options: SerializeOptions): string | null {
       const icon = calloutIcon(node.attrs?.icon);
       const meta = [
         ...(typeof node.attrs?.meta === 'string' && node.attrs.meta ? [node.attrs.meta] : []),
+        ...(node.attrs?.border === true ? ['border'] : []),
         ...(icon ? [`icon:${icon}`] : []),
       ];
       const metadata = meta.length ? `|${meta.join('|')}` : '';
@@ -176,15 +223,29 @@ function block(node: DocNode, options: SerializeOptions): string | null {
       return prefixLines(`[!${kind}${metadata}]${fold}${title}\n${body}`, '> ', '>');
     }
     case 'tableOfContents':
-      return '<!-- toc -->';
+      return options.plain ? null : '<!-- toc -->';
     case 'columns': {
+      if (options.plain)
+        return blocks(
+          (node.content ?? []).flatMap((column) => column.content ?? []),
+          options,
+        );
       // plain html wrappers, other markdown apps show the columns one after another
-      const columns = (node.content ?? []).map(
-        (column) => `<div data-column>\n\n${blocks(column.content ?? [], options)}\n\n</div>`,
-      );
+      const columns = (node.content ?? []).map((column) => {
+        // a column dragged to a width of its own, the others left as they were keep the file the same
+        const width = columnWidth(column.attrs?.width);
+        const open = width === null ? '<div data-column>' : `<div data-column data-width="${width}">`;
+        return `${open}\n\n${blocks(column.content ?? [], options)}\n\n</div>`;
+      });
       return `<div data-columns>\n${columns.join('\n')}\n</div>`;
     }
     case 'tabs': {
+      if (options.plain)
+        return (node.content ?? [])
+          .map((tab) => [String(tab.attrs?.title ?? ''), blocks(tab.content ?? [], options)])
+          .flat()
+          .filter(Boolean)
+          .join('\n\n');
       // the same wrappers as columns, each tab's title on its own. other apps show the tabs one after another
       const tabs = (node.content ?? []).map((tab) => {
         const title = String(tab.attrs?.title ?? '')
@@ -198,11 +259,14 @@ function block(node: DocNode, options: SerializeOptions): string | null {
     }
     case 'details': {
       const [summary, content] = node.content ?? [];
-      const text = summary ? escapeHtml(inline(summary.content ?? [], options)) : '';
-      // a toggle heading wraps its title in a heading tag, which browsers and other apps show as one
+      const words = summary ? inline(summary.content ?? [], options) : '';
       const level = toggleLevel(summary?.attrs?.level);
-      const title = level ? `<h${level}>${text}</h${level}>` : text;
       const body = content ? blocks(content.content ?? [], options) : '';
+      if (options.plain)
+        return [level ? `${'#'.repeat(level)} ${words}` : words, body].filter(Boolean).join('\n\n');
+      // a toggle heading wraps its title in a heading tag, which browsers and other apps show as one
+      const text = escapeHtml(words);
+      const title = level ? `<h${level}>${text}</h${level}>` : text;
       // an open toggle is written open, so it is still open when the page comes back
       return `<details${node.attrs?.open === true ? ' open' : ''}>
 <summary>${title}</summary>
@@ -219,6 +283,17 @@ ${body}
   }
 }
 
+// two lists of a kind right after one another would be read back as one. markdown starts a new list where the
+// marker changes, so the second has the other one
+function otherMarkers(nodes: DocNode[]): Set<DocNode> {
+  const turned = new Set<DocNode>();
+  nodes.forEach((node, index) => {
+    const before = nodes[index - 1];
+    if (isList(node) && before?.type === node.type && !turned.has(before)) turned.add(node);
+  });
+  return turned;
+}
+
 function listItems(
   list: DocNode,
   marker: (index: number, item: DocNode) => string,
@@ -231,24 +306,25 @@ function listItems(
       const parts: string[] = [];
       // an item that starts empty never leaves a bare - on its line, under text that reads as a heading
       // underline. a picture moves up onto the line, anything else waits under a <br>
-      if (isEmptyParagraph(children[0]) && bullet.trim() === '-') {
+      if (isEmptyParagraph(children[0]) && /^[-*] $/.test(bullet)) {
         if (children[1]?.type === 'image') children = children.slice(1);
         else {
-          parts.push('<br>');
+          parts.push(options.plain ? '' : '<br>');
           children = children.slice(1);
         }
       }
       // an item's own background is a comment at the end of its first line, other apps hide it
-      const background = blockBackground(item);
+      const background = options.plain ? null : blockBackground(item);
+      const turned = otherMarkers(children);
       children.forEach((child, childIndex) => {
-        let text = block(child, options) ?? '';
+        let text = block(child, options, turned.has(child)) ?? '';
         if (childIndex === 0 && background && !text.includes('\n'))
           text = `${text} ${BACKGROUND_COMMENT(background)}`;
         if (childIndex === 0 && parts.length === 0) parts.push(text);
         else parts.push((isList(child) ? '\n' : '\n\n') + text);
       });
       const body = parts.join('');
-      const indent = ' '.repeat(bullet.startsWith('- [') ? 2 : bullet.length);
+      const indent = ' '.repeat(/^[-*] \[/.test(bullet) ? 2 : bullet.length);
       return (
         bullet +
         body
@@ -264,17 +340,26 @@ function isList(node: DocNode): boolean {
   return node.type === 'bulletList' || node.type === 'orderedList' || node.type === 'taskList';
 }
 
-// a callout's own icon: an emoji, 'none' for no icon, or null for the one its type comes with
+// a callout's own icon: an emoji, a flat icon such as icon:lightbulb:fill:orange, 'none' for no icon, or null for the one its type comes with
 export function calloutIcon(value: unknown): string | null {
   if (typeof value !== 'string') return null;
   const icon = value.trim();
-  return icon && icon.length <= 16 && !/[|\]\n]/.test(icon) ? icon : null;
+  return icon && icon.length <= 80 && !/[|\]\n]/.test(icon) ? icon : null;
 }
 
 export function imageWidth(value: unknown): number | null {
   return typeof value === 'number' && Number.isFinite(value) && value >= 40 && value <= 4000
     ? Math.round(value)
     : null;
+}
+
+// a column's share of its row, 1 being an even share, so a column with none keeps an even share beside
+// columns that were dragged wider or narrower
+export function columnWidth(value: unknown): number | null {
+  const width = typeof value === 'string' && value.trim() ? Number(value) : value;
+  if (typeof width !== 'number' || !Number.isFinite(width) || width <= 0) return null;
+  const rounded = Math.round(Math.min(20, Math.max(0.05, width)) * 1000) / 1000;
+  return rounded === 1 ? null : rounded;
 }
 
 export function toggleLevel(value: unknown): 1 | 2 | 3 | 4 | 5 | 6 | null {
@@ -339,6 +424,10 @@ export const MENTION_TITLE = 'mention';
 export const EMBED_TITLE_COMMENT = '<!-- embed: no title -->';
 // an html code block drawn as a page under its code
 export const PREVIEW_COMMENT = '<!-- preview -->';
+// the words under a block of code. a comment can't hold --, so dashes in it are written single
+export const CAPTION_COMMENT = (caption: string) =>
+  `<!-- caption: ${caption.replace(/\s+/g, ' ').replace(/-{2,}/g, '-').trim()} -->`;
+export const CAPTION_PATTERN = /^<!--\s*caption:\s*([\s\S]*?)\s*-->$/;
 // a numbered list counted a, b, c. markdown only has numbers, so other apps show it numbered
 export const LETTERS_COMMENT = '<!-- letters -->';
 // a quote shown large, as a pull quote
@@ -359,7 +448,8 @@ function cellBlocks(nodes: DocNode[], options: SerializeOptions): string {
   for (const node of nodes) {
     const text = cellBlock(node, options);
     // lines between paragraphs are <br>, a list's own tags already start and end a line
-    if (previous && !isList(previous) && !isList(node)) out += '<br>';
+    if (previous && options.plain) out += ' ';
+    else if (previous && !isList(previous) && !isList(node)) out += '<br>';
     out += text;
     previous = node;
   }
@@ -375,6 +465,8 @@ function cellBlock(node: DocNode, options: SerializeOptions): string {
 }
 
 function listHtml(list: DocNode, options: SerializeOptions): string {
+  if (options.plain)
+    return (list.content ?? []).map((item) => cellBlocks(item.content ?? [], options)).join(', ');
   const ordered = list.type === 'orderedList';
   const task = list.type === 'taskList';
   const start = typeof list.attrs?.start === 'number' ? Math.max(0, Math.floor(list.attrs.start)) : 1;
@@ -405,6 +497,7 @@ function table(node: DocNode, options: SerializeOptions): string {
   const line = (row: string[]) => `| ${pad(row).join(' | ')} |`;
   const [header, ...body] = rows;
   const lines = [line(header!), line(Array.from({ length: width }, () => '---')), ...body.map(line)];
+  if (options.plain) return lines.join('\n');
   // markdown has no header column, a comment above the table keeps it. every row past the first starts
   // with a header cell when it is on
   const later = grid.slice(1).filter((row) => row[0]);
@@ -449,69 +542,79 @@ function inline(nodes: DocNode[], options: SerializeOptions, inTable = false): s
     }
   };
 
+  const openMark = (mark: DocMark) => {
+    const comment = commentOf(mark);
+    out += comment
+      ? commentTag(comment, docToMarkdown({ type: 'doc', content: comment.body }, options).trim(), inTable)
+      : MARK_OPEN[mark.type]!(mark);
+    open.push(mark);
+  };
+  const keepOpen = (marks: DocMark[]) => {
+    let keep = 0;
+    while (keep < open.length && keep < marks.length && sameMark(open[keep]!, marks[keep]!)) keep++;
+    closeTo(keep);
+    return keep;
+  };
+  // a link to a page, a date or a formula, which can be commented on but has no other marks
+  const piece = (node: DocNode, text: string) => {
+    const comments = options.plain ? [] : (node.marks ?? []).filter((mark) => commentOf(mark));
+    const keep = keepOpen(comments);
+    out += pendingSpace;
+    pendingSpace = '';
+    comments.slice(keep).forEach(openMark);
+    out += text;
+  };
+
   for (const node of nodes) {
     if (node.type === 'hardBreak') {
       closeTo(0);
-      out += pendingSpace + (inTable ? '<br>' : '\\\n');
+      out += options.plain ? (inTable ? ' ' : '\n') : pendingSpace + (inTable ? '<br>' : '\\\n');
       pendingSpace = '';
       continue;
     }
     if (node.type === 'pageLink') {
-      closeTo(0);
-      out += pendingSpace + wikiLink(node, options, inTable);
-      pendingSpace = '';
+      piece(node, wikiLink(node, options, inTable));
       continue;
     }
     if (node.type === 'linkMention') {
       // a link shown as a small chip with the page's title, an ordinary link with "mention" as its title
-      closeTo(0);
       const title = escapeText(String(node.attrs?.title ?? '').replace(/[[\]]/g, '')) || 'link';
-      out += `${pendingSpace}[${title}](${formatHref(String(node.attrs?.href ?? ''))} "${MENTION_TITLE}")`;
-      pendingSpace = '';
+      piece(node, `[${title}](${formatHref(String(node.attrs?.href ?? ''))} "${MENTION_TITLE}")`);
       continue;
     }
     if (node.type === 'dateMention') {
       // dates are written as links to that day's note, the way obsidian names daily notes
-      closeTo(0);
       const time = String(node.attrs?.time ?? '');
       const end = String(node.attrs?.end ?? '');
       const endTime = String(node.attrs?.endTime ?? '');
       const repeat = String(node.attrs?.repeat ?? '');
-      out += `${pendingSpace}[[${String(node.attrs?.date ?? '')}]]${/^\d{2}:\d{2}$/.test(time) ? ` ${time}` : ''}`;
+      piece(node, `[[${String(node.attrs?.date ?? '')}]]${/^\d{2}:\d{2}$/.test(time) ? ` ${time}` : ''}`);
       // runs until another day, and repeats, written the way obsidian's tasks plugin reads them
       if (/^\d{4}-\d{2}-\d{2}$/.test(end))
         out += ` → [[${end}]]${/^\d{2}:\d{2}$/.test(endTime) ? ` ${endTime}` : ''}`;
       if (repeat) out += ` ${REPEAT_MARK} ${repeat}`;
-      pendingSpace = '';
       continue;
     }
     if (node.type === 'inlineMath') {
-      closeTo(0);
-      out += `${pendingSpace}$${String(node.attrs?.latex ?? '').trim()}$`;
-      pendingSpace = '';
+      piece(node, `$${String(node.attrs?.latex ?? '').trim()}$`);
       continue;
     }
     if (node.type !== 'text' || !node.text) continue;
 
-    const marks = sortMarks(node.marks ?? []);
+    const marks = sortMarks(node.marks ?? []).filter((mark) => !options.plain || !HTML_MARKS.has(mark.type));
     const isCode = marks.some((mark) => mark.type === 'code');
     const link = marks.find((mark) => mark.type === 'link');
     const file = wikiFileOf(link?.attrs);
     const wrapping = marks.filter((mark) => mark.type !== 'code' && !(file && mark === link));
     const [, lead = '', core = '', trail = ''] = /^(\s*)([\s\S]*?)(\s*)$/.exec(node.text) ?? [];
 
-    let keep = 0;
-    while (keep < open.length && keep < wrapping.length && sameMark(open[keep]!, wrapping[keep]!)) keep++;
-    closeTo(keep);
+    const keep = keepOpen(wrapping);
     out += pendingSpace + lead;
     if (core.length === 0) {
       pendingSpace = trail;
       continue;
     }
-    for (const mark of wrapping.slice(keep)) {
-      out += MARK_OPEN[mark.type]!(mark);
-      open.push(mark);
-    }
+    wrapping.slice(keep).forEach(openMark);
     if (file) {
       // A standalone Markdown link is lifted to an attachment on read. Keep wiki links inline.
       const path = options.filePath?.(file.fileId, file);
@@ -534,6 +637,7 @@ function sortMarks(marks: DocMark[]): DocMark[] {
 function sameMark(a: DocMark, b: DocMark): boolean {
   return (
     a.type === b.type &&
+    a.attrs?.id === b.attrs?.id &&
     a.attrs?.href === b.attrs?.href &&
     (a.attrs?.color ?? null) === (b.attrs?.color ?? null)
   );

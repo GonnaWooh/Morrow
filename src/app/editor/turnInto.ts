@@ -1,5 +1,5 @@
 import { Extension } from '@tiptap/core';
-import type { Editor } from '@tiptap/core';
+import type { CommandProps, Editor } from '@tiptap/core';
 import { Fragment } from '@tiptap/pm/model';
 import type { Node as PMNode, Schema } from '@tiptap/pm/model';
 import { Plugin, PluginKey, Selection, TextSelection } from '@tiptap/pm/state';
@@ -7,6 +7,7 @@ import type { EditorState } from '@tiptap/pm/state';
 import { liftTarget } from '@tiptap/pm/transform';
 import { isMac } from '../platform/desktop';
 import { getPreferences } from '../platform/preferences';
+import { itemAfterMedia } from './listMedia';
 
 export type TurnTarget =
   | { kind: 'paragraph' }
@@ -143,6 +144,64 @@ export function turnListItem(editor: Editor, pos: number, target: TurnTarget): b
   return true;
 }
 
+const WRAPPERS = new Set(['callout', 'blockquote']);
+
+// a callout or a quote turns as a whole, the way an item of a list does. a callout's title is its first line, which
+// becomes the new block, and the rest of what it holds comes after it, or stays under an item or in a toggle. says
+// whether that is all, or the first line is on the page now and still has to turn
+export function turnWrapped(editor: Editor, pos: number, target: TurnTarget): boolean {
+  const { state } = editor;
+  const { schema } = state;
+  const { paragraph, listItem, codeBlock, callout, blockquote } = schema.nodes;
+  const wrapper = state.doc.nodeAt(pos);
+  if (!wrapper || !WRAPPERS.has(wrapper.type.name) || !paragraph || !listItem) return false;
+  if (wrapper.type.name === target.kind) return true;
+  const blocks: PMNode[] = [];
+  const title = typeof wrapper.attrs.title === 'string' ? wrapper.attrs.title.trim() : '';
+  if (title) blocks.push(paragraph.create(null, schema.text(title)));
+  wrapper.forEach((child) => blocks.push(child));
+  // the empty line of a callout that is only a title
+  if (title && blocks.length === 2 && blocks[1]!.isTextblock && !blocks[1]!.content.size) blocks.pop();
+  const first = blocks[0]!;
+  const wraps = target.kind === 'callout' ? callout : target.kind === 'blockquote' ? blockquote : null;
+  let made: PMNode[] | null = null;
+  let whole = true;
+  if (wraps) made = [wraps.create(null, blocks)];
+  else if (target.kind === 'codeBlock' && codeBlock) {
+    const text = blocks
+      .map((block) =>
+        block.textBetween(0, block.content.size, '\n', (leaf) =>
+          leaf.type.name === 'hardBreak' ? '\n' : '',
+        ),
+      )
+      .join('\n');
+    made = [
+      codeBlock.create({ language: getPreferences().codeLanguage || null }, text ? schema.text(text) : null),
+    ];
+  } else if (first.isTextblock && target.kind !== 'equation' && target.kind !== 'paragraph') {
+    const line = first.type.name === 'paragraph' ? first : paragraph.create(null, first.content);
+    made = convertItem(schema, listItem.create(null, [line, ...blocks.slice(1)]), target);
+  }
+  if (!made) {
+    // as text it only opens up, and its lines stay as they are with the links to them
+    made = blocks;
+    whole = target.kind === 'paragraph';
+  }
+  const tr = state.tr.replaceWith(pos, pos + wrapper.nodeSize, made);
+  // a list beside one of its kind joins it
+  const end = pos + made.reduce((size, block) => size + block.nodeSize, 0);
+  for (const at of [end, pos]) {
+    const { nodeBefore, nodeAfter } = tr.doc.resolve(at);
+    if (nodeBefore && nodeAfter && LISTS.has(nodeBefore.type.name) && sameList(nodeBefore, nodeAfter))
+      tr.join(at);
+  }
+  const selection = TextSelection.findFrom(tr.doc.resolve(Math.min(pos, tr.doc.content.size)), 1);
+  if (selection) tr.setSelection(selection);
+  editor.view.dispatch(tr.scrollIntoView());
+  editor.view.focus();
+  return whole;
+}
+
 // the list item the cursor is writing the first line of, so a / command there changes only that item
 export function listItemAtCursor(editor: Editor): number | null {
   const { $from, empty } = editor.state.selection;
@@ -253,6 +312,11 @@ export const IndentedLines = Extension.create({
   addKeyboardShortcuts() {
     return {
       Enter: ({ editor }) => {
+        const next = itemAfterMedia(editor.state);
+        if (next) {
+          editor.view.dispatch(next);
+          return true;
+        }
         const { $from, empty } = editor.state.selection;
         if (!empty || $from.depth < 3 || $from.parent.type.name !== 'paragraph') return false;
         const item = $from.node(-1);
@@ -312,6 +376,97 @@ export const IndentedLines = Extension.create({
         editor.view.dispatch(tr);
         return editor.commands.joinForward();
       },
+    };
+  },
+});
+
+const isDivider = (node: PMNode | null | undefined) => node?.type.name === 'horizontalRule';
+
+// a divider at the caret, which goes on to an empty line under it the way typing --- leaves it. tiptap's own
+// command moves to the block below instead, and picks it whole when it is a list, a callout or a picture, where
+// the next letter typed would replace it
+export function addDivider({ state, tr, chain }: CommandProps): boolean {
+  const { $to } = state.selection;
+  // the rest of a line cut in two is what goes on under it
+  const rest = $to.parent.isTextblock && $to.parentOffset < $to.parent.content.size;
+  return chain()
+    .insertContent({ type: 'horizontalRule' })
+    .command(({ dispatch }) => {
+      const { $to: end } = tr.selection;
+      // the divider is right before the selection, or before the line it is in
+      const under = end.parent.isTextblock ? end.before() : end.pos;
+      const next = tr.doc.resolve(under).nodeAfter;
+      if (!dispatch) return true;
+      if (!next?.isTextblock || (!rest && next.content.size > 0))
+        tr.insert(under, state.schema.nodes.paragraph!.create());
+      tr.setSelection(TextSelection.create(tr.doc, under + 1)).scrollIntoView();
+      return true;
+    })
+    .run();
+}
+
+// backspace at the start of a line right under a divider takes the divider away and leaves the caret where
+// it is. on an empty line prosemirror would take the line instead and pick the divider, and a divider never
+// holds the caret. the first line of a list, quote or toggle under a divider still loses its bullet first
+function backspaceDivider(editor: Editor): boolean {
+  const { $from, empty } = editor.state.selection;
+  if (!empty || !$from.parent.isTextblock || $from.parentOffset !== 0 || $from.depth < 1) return false;
+  // an empty code block turns back into a line first, as it does anywhere else
+  if ($from.parent.type.spec.code && $from.parent.content.size === 0) return false;
+  const line = $from.before();
+  const divider = editor.state.doc.resolve(line).nodeBefore;
+  if (!isDivider(divider)) return false;
+  // backspace right after typing --- gives the dashes back
+  if (editor.commands.undoInputRule()) return true;
+  editor.view.dispatch(editor.state.tr.delete(line - divider!.nodeSize, line).scrollIntoView());
+  return true;
+}
+
+// delete at the end of a line right above a divider takes the divider away, from a line at any depth. from
+// inside a list prosemirror would only pick the divider, and from a quote or callout it pulled it inside
+function deleteDivider(editor: Editor): boolean {
+  const { $from, empty } = editor.state.selection;
+  if (!empty || !$from.parent.isTextblock || $from.parentOffset !== $from.parent.content.size) return false;
+  // where the line's end meets the next block, the way prosemirror's join forward finds it
+  if ($from.parent.type.spec.isolating) return false;
+  for (let depth = $from.depth - 1; depth >= 0; depth--) {
+    const parent = $from.node(depth);
+    if ($from.index(depth) + 1 < parent.childCount) {
+      const cut = $from.after(depth + 1);
+      const divider = editor.state.doc.resolve(cut).nodeAfter;
+      if (!isDivider(divider)) return false;
+      editor.view.dispatch(editor.state.tr.delete(cut, cut + divider!.nodeSize).scrollIntoView());
+      return true;
+    }
+    if (parent.type.spec.isolating) return false;
+  }
+  return false;
+}
+
+// backspace and delete beside a divider, ahead of block picking's group delete only
+export const DividerKeys = Extension.create({
+  name: 'dividerKeys',
+  priority: 1050,
+  addKeyboardShortcuts() {
+    const backspace = () => backspaceDivider(this.editor);
+    const del = () => deleteDivider(this.editor);
+    // the same keys tiptap's own backspace and delete answer to
+    return {
+      Backspace: backspace,
+      'Mod-Backspace': backspace,
+      'Shift-Backspace': backspace,
+      Delete: del,
+      'Mod-Delete': del,
+      ...(isMac
+        ? {
+            'Ctrl-h': backspace,
+            'Alt-Backspace': backspace,
+            'Ctrl-d': del,
+            'Ctrl-Alt-Backspace': del,
+            'Alt-Delete': del,
+            'Alt-d': del,
+          }
+        : {}),
     };
   },
 });

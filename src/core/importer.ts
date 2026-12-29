@@ -4,25 +4,33 @@ import { markdownToDoc } from './markdown/parse';
 import type { ParseOptions } from './markdown/parse';
 import { emptyDoc, newPageMeta } from './model';
 import { readPageText, takeProperties } from './vault/pageFile';
-import type { DocNode, FileMeta, PageId, PageMeta, PropValue, WorkspaceState } from './model';
-import { pageIdByTitle } from './search';
-import { childrenOf } from './tree';
+import type { DocNode, FileMeta, PageId, PageMeta, PropDef, PropValue, WorkspaceState } from './model';
+import { foldText } from './search';
+import { childrenOf, livePages } from './tree';
 
+// a file of an archive. pages and tables come with what is in them, any other file only needs its size, as it
+// goes from the archive to where it is kept without passing through here
 export interface ArchiveEntry {
   path: string;
-  data: Uint8Array;
+  data?: Uint8Array;
+  size?: number;
 }
 
-export interface ArchivePlan {
+export interface ArchivePlan<Entry extends ArchiveEntry = ArchiveEntry> {
   pages: PageMeta[];
   docs: Record<PageId, DocNode>;
-  files: Array<{ meta: FileMeta; data: Uint8Array }>;
+  files: Array<{ meta: FileMeta; entry: Entry }>;
   problems: string[];
 }
 
-const MAX_TABLE_ROWS = 1000;
+const MAX_TABLE_ROWS = 5000;
 // notion appends a 32 character hex id to every exported name
 const NOTION_ID = /\s+[0-9a-f]{32}$/i;
+const NOTION_FILE_ID = /([0-9a-f]{32})(?:_all)?$/i;
+// a page in a relation, its name and then in brackets the file it was exported as, or its address on
+// notion's site when it was left out of the export
+const PAGE_LINK =
+  /\s*([^]*?)\s*\((\S*?[0-9a-f]{32}(?:_all)?\.(?:md|csv|html?)|https?:\/\/(?:[\w-]+\.)*notion\.(?:so|site|com)\/\S+?)\)\s*(?:,|$)/iy;
 const MIME: Record<string, string> = {
   png: 'image/png',
   jpg: 'image/jpeg',
@@ -204,14 +212,35 @@ export function mimeType(name: string): string {
 }
 
 // turns a notion export or any folder of markdown files into pages, keeping the folder tree
-export function planArchiveImport(
+export function planArchiveImport<Entry extends ArchiveEntry>(
   state: WorkspaceState,
-  entries: ArchiveEntry[],
+  entries: Entry[],
   parentId: PageId | null,
   newId: () => string,
   now: number,
-): ArchivePlan {
+): ArchivePlan<Entry> {
+  const steps = archiveImportSteps(state, entries, parentId, newId, now);
+  for (;;) {
+    const step = steps.next();
+    if (step.done) return step.value;
+  }
+}
+
+// the same a page at a time, handing back how much of the text it has read, so that something else can happen
+// in between when there are thousands
+export function* archiveImportSteps<Entry extends ArchiveEntry>(
+  state: WorkspaceState,
+  entries: Entry[],
+  parentId: PageId | null,
+  newId: () => string,
+  now: number,
+): Generator<number, ArchivePlan<Entry>> {
   const decoder = new TextDecoder();
+  let read = 0;
+  const textOf = (entry: Entry) => {
+    read += entry.data?.byteLength ?? 0;
+    return decoder.decode(entry.data);
+  };
   const usable = entries
     .map((entry) => ({ ...entry, path: normalizePath(entry.path) }))
     .filter(
@@ -223,6 +252,7 @@ export function planArchiveImport(
     .map((entry) => ({ ...entry, path: entry.path.slice(root.length) }))
     .filter((entry) => entry.path);
 
+  const byTitle = titleIndex(state);
   const markdown = files.filter((entry) => /\.(md|markdown)$/i.test(entry.path));
   const tables = pickTables(files.filter((entry) => /\.csv$/i.test(entry.path)));
   const assets = new Map(
@@ -234,17 +264,35 @@ export function planArchiveImport(
   for (const entry of markdown)
     keys.set(stripExtension(entry.path), { id: newId(), title: cleanName(entry.path) });
   for (const entry of tables) {
-    const key = stripExtension(entry.path).replace(/_all$/, '');
+    const key = tableKey(entry.path);
     if (!keys.has(key)) keys.set(key, { id: newId(), title: cleanName(key) });
   }
+  // the first page of each name, for links that say no more than that
+  const named = new Map<string, PageId>();
+  for (const { id, title } of keys.values()) {
+    const folded = title.toLowerCase();
+    if (!named.has(folded)) named.set(folded, id);
+  }
+  const ownersOf = folderOwners([...keys.keys()]);
   const folders = new Map<string, { id: PageId; title: string }>();
   for (const key of [...keys.keys()]) {
     for (let dir = dirname(key); dir; dir = dirname(dir)) {
-      if (keys.has(dir) || folders.has(dir)) continue;
+      if (ownersOf(dir).length || folders.has(dir)) continue;
       folders.set(dir, { id: newId(), title: cleanName(dir) });
     }
   }
-  const pageAt = (key: string) => keys.get(key) ?? folders.get(key);
+  // the pages each page links to and the rows of each table, which tell two pages called the same apart when
+  // the folder of their name holds the subpages of both
+  const claims = new Map<string, Set<string>>();
+  const claim = (key: string, child: string) =>
+    void (claims.get(key) ?? claims.set(key, new Set()).get(key)!).add(child);
+  const parentOf = (key: string): PageId | null => {
+    const dir = dirname(key);
+    if (!dir) return parentId;
+    const owners = ownersOf(dir);
+    const owner = owners.find((other) => claims.get(other)?.has(key)) ?? owners[0];
+    return (owner === undefined ? folders.get(dir) : keys.get(owner))?.id ?? parentId;
+  };
 
   const referenced = new Map<string, FileMeta>();
   const extras = new Map<PageId, Partial<PageMeta>>();
@@ -257,12 +305,15 @@ export function planArchiveImport(
     const key = stripExtension(entry.path);
     const page = keys.get(key)!;
     const base = dirname(entry.path);
-    const parsed = readImportedFile(decoder.decode(entry.data), page.title, {
-      resolvePage: (title) => findByTitle(keys, title) ?? pageIdByTitle(state, title),
+    const parsed = readImportedFile(textOf(entry), page.title, {
+      resolvePage: (title) => named.get(title.trim().toLowerCase()) ?? byTitle(title),
       // a link to another page of the export, notion's html export links its pages as .html files
       resolveLink: (href) => {
         const target = resolveHref(base, href);
-        return target ? (keys.get(stripExtension(target.replace(/\.html?$/i, '.md')))?.id ?? null) : null;
+        const linked = target ? stripExtension(target.replace(/\.html?$/i, '.md')) : null;
+        if (linked === null || !keys.has(linked)) return null;
+        claim(key, linked);
+        return keys.get(linked)!.id;
       },
       resolveFile: (href) => {
         const target = resolveHref(base, href);
@@ -271,7 +322,8 @@ export function planArchiveImport(
         let meta = referenced.get(asset.path);
         if (!meta) {
           const name = asset.path.split('/').pop()!;
-          meta = { id: newId(), name, type: mimeType(name), size: asset.data.byteLength, createdAt: now };
+          const size = asset.data?.byteLength ?? asset.size ?? 0;
+          meta = { id: newId(), name, type: mimeType(name), size, createdAt: now };
           referenced.set(asset.path, meta);
         }
         return { fileId: meta.id, name: meta.name, image: meta.type.startsWith('image/') };
@@ -280,38 +332,82 @@ export function planArchiveImport(
     docs[page.id] = parsed.doc;
     titles.set(page.id, parsed.title.replace(NOTION_ID, '') || page.title);
     extras.set(page.id, parsed.fields);
+    yield read;
+  }
+
+  // the page a relation's link leads to, by the id notion ends its file's name with, wherever the file is
+  const byNotionId = new Map(
+    [...keys].flatMap(([key, page]) => {
+      const id = NOTION_FILE_ID.exec(key)?.[1];
+      return id ? [[id.toLowerCase(), { key, id: page.id }] as const] : [];
+    }),
+  );
+  const linkedPage = (path: string) =>
+    byNotionId.get(NOTION_FILE_ID.exec(path.replace(/\.[a-z]+$/i, ''))?.[1]?.toLowerCase() ?? '') ?? null;
+  const relations: ImportedRelation[] = [];
+
+  // the pages in the folder of each table, by their title
+  const rowsIn = new Map<string, Map<string, Array<{ key: string; id: PageId }>>>();
+  const tableKeys = new Set(tables.map((entry) => tableKey(entry.path)));
+  for (const [key, page] of keys) {
+    const title = (titles.get(page.id) ?? page.title).trim();
+    for (const owner of ownersOf(dirname(key))) {
+      if (!tableKeys.has(owner)) continue;
+      const rows = rowsIn.get(owner) ?? rowsIn.set(owner, new Map()).get(owner)!;
+      (rows.get(title) ?? rows.set(title, []).get(title)!).push({ key, id: page.id });
+    }
   }
 
   // notion databases arrive as a csv of rows plus a folder with a page per row, they become real databases
   const newRows: PageMeta[] = [];
   for (const entry of tables) {
-    const key = stripExtension(entry.path).replace(/_all$/, '');
+    const key = tableKey(entry.path);
     const page = keys.get(key)!;
-    const rows = parseCsv(decoder.decode(entry.data));
+    const rows = readCsv(textOf(entry));
+    yield read;
     if (rows.length === 0) continue;
     if (rows.length > MAX_TABLE_ROWS + 1)
       problems.push(`Only the first ${MAX_TABLE_ROWS} rows of ${page.title} were imported.`);
     const [header, ...body] = rows.slice(0, MAX_TABLE_ROWS + 1);
     const database = databaseFromTable(header!, body, newId);
+    // a column of links to pages is a relation, its values the names of the pages as they come in
+    const linksIn = database.properties.map((prop, column) => {
+      const cells = body.map((cells) => pageLinks(cells[column + 1] ?? ''));
+      const filled = body.filter((cells) => (cells[column + 1] ?? '').trim()).length;
+      if (!filled || cells.filter((links) => links?.length).length < filled) return null;
+      Object.assign(prop, { type: 'relation', options: [] });
+      const relation: ImportedRelation = { prop, database: page.id, targets: new Set(), links: new Set() };
+      relations.push(relation);
+      return {
+        relation,
+        rows: cells.map((links) => (links ?? []).map(({ title, path }) => ({ title, to: linkedPage(path) }))),
+      };
+    });
     merge(page.id, { kind: 'database', database });
     docs[page.id] ??= emptyDoc();
-    const rowPages = [...keys.entries()].filter(([rowKey]) => dirname(rowKey) === key);
-    const claimed = new Set<PageId>();
+    const rowPages = rowsIn.get(key);
     body.forEach((cells, index) => {
       const title = (cells[0] ?? '').trim() || 'Untitled';
       const values: Record<string, PropValue> = {};
+      // rows of the same name take their pages in turn
+      const match = rowPages?.get(title)?.shift();
       database.properties.forEach((prop, column) => {
-        const value = parseCellValue(prop, cells[column + 1] ?? '');
-        if (value !== null) values[prop.id] = value;
+        const links = linksIn[column]?.rows[index];
+        for (const { to } of links ?? []) {
+          if (!to) continue;
+          linksIn[column]!.relation.targets.add(to.key);
+          if (match) linksIn[column]!.relation.links.add(`${match.id} ${to.id}`);
+        }
+        const value = links
+          ? [...new Set(links.map(({ title, to }) => (to && titles.get(to.id)) || title))]
+          : parseCellValue(prop, cells[column + 1] ?? '');
+        if (value !== null && !(Array.isArray(value) && !value.length)) values[prop.id] = value;
       });
-      const match = rowPages.find(
-        ([, row]) => !claimed.has(row.id) && (titles.get(row.id) ?? row.title).trim() === title,
-      );
       if (match) {
-        claimed.add(match[1].id);
-        merge(match[1].id, { properties: values });
-        const doc = docs[match[1].id];
-        if (doc) docs[match[1].id] = withoutPropertyLines(doc, header!.slice(1));
+        claim(key, match.key);
+        merge(match.id, { properties: values });
+        const doc = docs[match.id];
+        if (doc) docs[match.id] = withoutPropertyLines(doc, header!.slice(1));
       } else {
         const id = newId();
         newRows.push(
@@ -322,12 +418,19 @@ export function planArchiveImport(
     });
   }
   for (const folder of folders.values()) docs[folder.id] = emptyDoc();
+  // a relation whose pages are all rows of one database is a relation to that database
+  const tableIds = new Set(tables.map((entry) => keys.get(tableKey(entry.path))!.id));
+  for (const { prop, targets } of relations) {
+    const [target, ...others] = new Set([...targets].map(parentOf));
+    if (target && !others.length && tableIds.has(target)) prop.relation = target;
+  }
+  joinTwoWay(relations);
 
   const all = [...keys.entries(), ...folders.entries()].sort(([a], [b]) => a.localeCompare(b));
   const counters = new Map<PageId | null, number>();
   const base = childrenOf(state.pages, parentId).length;
   const pages: PageMeta[] = all.map(([key, page]) => {
-    const parent = pageAt(dirname(key))?.id ?? parentId;
+    const parent = parentOf(key);
     const order = counters.get(parent) ?? (parent === parentId ? base : 0);
     counters.set(parent, order + 1);
     return newPageMeta({
@@ -345,13 +448,54 @@ export function planArchiveImport(
   return {
     pages: [...pages, ...newRows],
     docs,
-    files: [...referenced.entries()].map(([path, meta]) => ({ meta, data: assets.get(path)!.data })),
+    files: [...referenced.entries()].map(([path, meta]) => ({ meta, entry: assets.get(path)! })),
     problems,
   };
 }
 
 function normalizePath(path: string): string {
   return path.replace(/\\/g, '/').replace(/^(\.\/|\/)+/, '');
+}
+
+// a relation read out of a csv, the files its links lead to and which row links to which page
+interface ImportedRelation {
+  prop: PropDef;
+  database: PageId;
+  targets: Set<string>;
+  links: Set<string>;
+}
+
+// two databases whose relations to each other link the same pages both ways had one two-way relation in
+// notion, and have one again
+function joinTwoWay(relations: ImportedRelation[]): void {
+  for (const one of relations) {
+    if (one.prop.backProp || !one.links.size) continue;
+    const back = [...one.links].map((link) => link.split(' ').reverse().join(' '));
+    const other = relations.find(
+      (candidate) =>
+        candidate !== one &&
+        !candidate.prop.backProp &&
+        candidate.database === one.prop.relation &&
+        candidate.prop.relation === one.database &&
+        candidate.links.size === back.length &&
+        back.every((link) => candidate.links.has(link)),
+    );
+    if (!other) continue;
+    one.prop.backProp = other.prop.id;
+    other.prop.backProp = one.prop.id;
+  }
+}
+
+// the pages a folder holds the subpages of. it is named after its page's file, and notion leaves the id off
+// the folder while the file keeps it, so the subpages of Trip 0123….md are in Trip/. two pages called the
+// same share one folder that way
+function folderOwners(keys: string[]): (dir: string) => string[] {
+  const known = new Set(keys);
+  const named = (path: string) =>
+    `${dirname(path)}/${cleanName(path).normalize('NFC').replace(/\s+/g, ' ').toLowerCase()}`;
+  const byName = new Map<string, string[]>();
+  for (const key of keys) byName.set(named(key), [...(byName.get(named(key)) ?? []), key]);
+  return (dir) => (!dir ? [] : known.has(dir) ? [dir] : (byName.get(named(dir)) ?? []));
 }
 
 // a single folder wrapping everything, like notion's export folder, is not a page
@@ -366,15 +510,20 @@ function commonWrapper(paths: string[]): string {
   }
 }
 
-function pickTables(entries: ArchiveEntry[]): ArchiveEntry[] {
-  const byKey = new Map<string, ArchiveEntry>();
+function pickTables<Entry extends ArchiveEntry>(entries: Entry[]): Entry[] {
+  const byKey = new Map<string, Entry>();
   for (const entry of entries) {
-    const key = stripExtension(entry.path).replace(/_all$/, '');
+    const key = tableKey(entry.path);
     const current = byKey.get(key);
     // notion writes both name.csv and name_all.csv, the second has every row
     if (!current || /_all\.csv$/i.test(entry.path)) byKey.set(key, entry);
   }
   return [...byKey.values()];
+}
+
+// a table's page, notion can write its rows twice, once for the view it was left in and once with them all
+function tableKey(path: string): string {
+  return stripExtension(path).replace(/_all$/, '');
 }
 
 function stripExtension(path: string): string {
@@ -391,10 +540,19 @@ function cleanName(path: string): string {
   return name.replace(NOTION_ID, '').trim() || 'Untitled';
 }
 
-function findByTitle(keys: Map<string, { id: PageId; title: string }>, title: string): PageId | null {
-  const folded = title.trim().toLowerCase();
-  for (const page of keys.values()) if (page.title.toLowerCase() === folded) return page.id;
-  return null;
+// finds the workspace's own pages by title, looking through them once rather than for every link
+function titleIndex(state: WorkspaceState): (title: string) => PageId | null {
+  let index: Map<string, PageId> | null = null;
+  return (title) => {
+    if (!index) {
+      index = new Map();
+      for (const page of livePages(state.pages)) {
+        const folded = foldText(page.title.trim());
+        if (!index.has(folded)) index.set(folded, page.id);
+      }
+    }
+    return index.get(foldText(title.trim())) ?? null;
+  };
 }
 
 // resolves a relative href against the folder of the file that contains it
@@ -416,7 +574,33 @@ function resolveHref(base: string, href: string): string | null {
   return out.join('/');
 }
 
+// the pages a cell of a relation names, in notion's way of writing one in a csv: Alpha (Projects/Alpha%20
+// 0123….md), Beta (Projects/Beta%204567….md). null when the cell says anything else
+export function pageLinks(cell: string): Array<{ title: string; path: string }> | null {
+  if (!cell.includes('(')) return null;
+  const links: Array<{ title: string; path: string }> = [];
+  PAGE_LINK.lastIndex = 0;
+  while (PAGE_LINK.lastIndex < cell.length) {
+    const match = PAGE_LINK.exec(cell);
+    if (!match) return null;
+    links.push({ title: match[1]!.trim() || 'Untitled', path: match[2]! });
+  }
+  return links;
+}
+
+// a csv's rows, with pages in relations as their names alone
 export function parseCsv(text: string): string[][] {
+  return readCsv(text).map((cells) =>
+    cells.map(
+      (cell) =>
+        pageLinks(cell)
+          ?.map((link) => link.title)
+          .join(', ') ?? cell,
+    ),
+  );
+}
+
+function readCsv(text: string): string[][] {
   const rows: string[][] = [];
   let row: string[] = [];
   let field = '';

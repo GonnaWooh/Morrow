@@ -18,9 +18,11 @@ export interface WindowHostOptions {
   commitEditors: () => void;
   // when true, start idle until a secondary window opens or requests a snapshot
   idleWhenEmpty?: boolean;
-  onCommandApplied?: (prior: WorkspaceState, next: WorkspaceState, commands: Command[]) => void;
+  beforeCommands?: (commands: Command[]) => void;
+  onCommandApplied?: (prior: WorkspaceState, commands: Command[]) => void;
   onMetaChanged?: (kind: string) => void;
-  onSwitchVault?: (dir: string, options?: { copyLegacy?: boolean }) => void;
+  onImport?: (parentId: PageId | null) => void;
+  onSwitchVault?: (dir: string, options?: { copyLegacy?: boolean; syncAfterOpen?: string }) => void;
 }
 
 const ALL_SECONDARY = 'all-secondary';
@@ -44,10 +46,10 @@ function touchedIds(commands: Command[]): PageId[] {
   return [...ids];
 }
 
-function snapshotForIds(session: SessionLike, ids: PageId[]): Pick<
-  CommandErrorPayload,
-  'pages' | 'docs' | 'removed' | 'removedDocs' | 'unreadable'
-> {
+function snapshotForIds(
+  session: SessionLike,
+  ids: PageId[],
+): Pick<CommandErrorPayload, 'pages' | 'docs' | 'removed' | 'removedDocs' | 'unreadable'> {
   const state = session.getState();
   const pages: Record<PageId, PageMeta> = {};
   const docs: Record<PageId, DocNode> = {};
@@ -268,6 +270,7 @@ export function startWindowHost(
     const originSeq = typeof message.originSeq === 'number' ? message.originSeq : 0;
     // flush main's pending editor edits first so nothing typed in main is silently dropped
     options.commitEditors();
+    options.beforeCommands?.(message.commands);
     const prior = session.getState();
     pendingOrigin = { origin: message.origin, originSeq };
     let result: Result<WorkspaceState>;
@@ -289,7 +292,7 @@ export function startWindowHost(
       return;
     }
     // run automations and back-relations outside pendingOrigin so secondary windows receive them
-    options.onCommandApplied?.(prior, result.value, message.commands);
+    options.onCommandApplied?.(prior, message.commands);
   });
 
   const handleRpc = async (request: SessionRpcRequest): Promise<unknown> => {
@@ -387,8 +390,19 @@ export function startWindowHost(
     void transport.emit(ALL_SECONDARY, 'window:meta-changed', raw);
   });
 
+  const stopImport = transport.on('window:import', (parentId) => {
+    if (
+      parentId === null ||
+      (typeof parentId === 'string' && Object.hasOwn(session.getState().pages, parentId))
+    )
+      options.onImport?.(parentId);
+  });
+
   const stopSwitch = transport.on('window:switch-vault', (raw) => {
-    const payload = raw as { dir?: unknown; options?: { copyLegacy?: boolean } } | null;
+    const payload = raw as {
+      dir?: unknown;
+      options?: { copyLegacy?: boolean; syncAfterOpen?: string };
+    } | null;
     if (typeof payload?.dir === 'string') options.onSwitchVault?.(payload.dir, payload.options);
   });
 
@@ -402,6 +416,7 @@ export function startWindowHost(
     stopCommand();
     stopRpc();
     stopMeta();
+    stopImport();
     stopSwitch();
   };
 }

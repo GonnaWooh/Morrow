@@ -1,10 +1,16 @@
 // turns pages into a small static website: plain html files, one stylesheet, no scripts and nothing loaded from elsewhere
-import { canvasFromDoc } from './canvas';
+import { canvasFromDoc, inkColor, strokeShape } from './canvas';
+import type { CanvasData, CanvasNode } from './canvas';
+import { commentOf, commentThreads } from './comments';
+import { childrenIn, mindTree } from './mindmap';
+import { contactHref } from './contact';
+import { mapsUrl } from './place';
 import { formatValue, rowsOf, valueOf } from './database';
 import { docToPlainText, inlineText } from './doc';
-import { linksInDoc } from './links';
-import { displayTitle } from './model';
-import type { DocMark, DocNode, FileId, PageId, PageMeta, WorkspaceState } from './model';
+import { linksInDoc, picturePage } from './links';
+import { calloutIcon, columnWidth } from './markdown/serialize';
+import { calloutEmoji, CALLOUT_TONES, displayTitle } from './model';
+import type { CalloutTone, DocMark, DocNode, FileId, PageId, PageMeta, WorkspaceState } from './model';
 import { childrenOf, descendantsOf, livePages } from './tree';
 import { safeFileName } from './vault/paths';
 
@@ -17,6 +23,8 @@ export interface SiteOptions {
   title: string;
   // formulas as html, the app renders them with katex
   renderMath?: (latex: string, display: boolean) => string;
+  // icons that are not emoji as html, which the app draws
+  renderIcon?: (icon: string) => string | null;
   font?: SiteFont;
 }
 
@@ -34,7 +42,13 @@ export interface Site {
 const escape = (text: string) =>
   text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 
-const SAFE_HREF = /^(https?:|mailto:)/i;
+const SAFE_HREF = /^(https?:|mailto:|tel:)/i;
+
+// an icon as html: an emoji is itself, a flat icon or a picture of one's own is drawn by the app
+function iconHtml(icon: string | null | undefined, draw?: (icon: string) => string | null): string {
+  if (!icon) return '';
+  return /^(icon|emoji):/.test(icon) ? (draw?.(icon) ?? '') : escape(icon);
+}
 
 export function buildSite(state: WorkspaceState, options: SiteOptions): Site {
   const root = options.rootId ? state.pages[options.rootId] : undefined;
@@ -99,8 +113,8 @@ export function buildSite(state: WorkspaceState, options: SiteOptions): Site {
         : `<ul>${list
             .map((page) => {
               const children = childrenOf(state.pages, page.id).filter((child) => ids.has(child.id));
-              // a flat icon is drawn by the app, the site only shows emoji
-              const label = `${page.icon && !/^(icon|emoji):/.test(page.icon) ? `${escape(page.icon)} ` : ''}${escape(displayTitle(page))}`;
+              const icon = iconHtml(page.icon, options.renderIcon);
+              const label = `${icon ? `${icon} ` : ''}${escape(displayTitle(page))}`;
               return `<li><a href="${names.get(page.id)}"${page.id === current ? ' aria-current="page"' : ''}>${label}</a>${branch(children, depth + 1)}</li>`;
             })
             .join('')}</ul>`;
@@ -112,6 +126,8 @@ export function buildSite(state: WorkspaceState, options: SiteOptions): Site {
     assetPath,
     titleOf: (id) => (state.pages[id] ? displayTitle(state.pages[id]) : null),
     renderMath: options.renderMath,
+    renderIcon: options.renderIcon,
+    toFile: true,
   };
   const files: SiteFile[] = [{ path: 'style.css', content: SITE_CSS }];
   for (const page of included) {
@@ -132,6 +148,7 @@ export function buildSite(state: WorkspaceState, options: SiteOptions): Site {
     const tags = page.tags.length
       ? `<p class="tags">${page.tags.map((tag) => `<span>#${escape(tag)}</span>`).join(' ')}</p>`
       : '';
+    const icon = iconHtml(page.icon, options.renderIcon);
     const description = escape(
       docToPlainText(doc ?? { type: 'doc' })
         .slice(0, 160)
@@ -153,7 +170,7 @@ export function buildSite(state: WorkspaceState, options: SiteOptions): Site {
 <nav class="site-nav" aria-label="Pages"><a class="site-title" href="${root ? 'index.html' : (names.get(topLevel[0]?.id ?? '') ?? 'index.html')}">${escape(options.title)}</a>${nav(page.id)}</nav>
 <main>
 <article class="page">
-<header><h1 class="page-title" dir="auto">${page.icon && !/^(icon|emoji):/.test(page.icon) ? `<span class="icon">${escape(page.icon)}</span> ` : ''}${escape(displayTitle(page))}</h1>${tags}</header>
+<header><h1 class="page-title" dir="auto">${icon ? `<span class="icon">${icon}</span> ` : ''}${escape(displayTitle(page))}</h1>${tags}</header>
 <div class="page-body">${main}</div>
 </article>
 ${sub}${back ? `<section class="backlinks"><h2>Linked from</h2><ul>${back}</ul></section>` : ''}
@@ -184,12 +201,17 @@ export function standalonePage(
   title: string,
   body: string,
   // more of a stylesheet written in after the site's, such as katex's for formulas
-  options: { font?: SiteFont; icon?: string | null; styles?: string } = {},
+  options: {
+    font?: SiteFont;
+    icon?: string | null;
+    renderIcon?: (icon: string) => string | null;
+    styles?: string;
+    // shown under the page, see commentsHtml
+    comments?: string;
+  } = {},
 ): string {
-  const icon =
-    options.icon && !/^(icon|emoji):/.test(options.icon)
-      ? `<span class="icon">${escape(options.icon)}</span> `
-      : '';
+  const drawn = iconHtml(options.icon, options.renderIcon);
+  const icon = drawn ? `<span class="icon">${drawn}</span> ` : '';
   return `<!doctype html>
 <html lang="en">
 <head>
@@ -204,7 +226,7 @@ export function standalonePage(
 <article class="page">
 <header><h1 class="page-title" dir="auto">${icon}${escape(title)}</h1></header>
 <div class="page-body">${body}</div>
-</article>
+</article>${options.comments ? `\n${options.comments}` : ''}
 </main>
 </body>
 </html>
@@ -216,6 +238,9 @@ export interface RenderContext {
   assetPath: (fileId: FileId) => string;
   titleOf: (id: PageId) => string | null;
   renderMath: ((latex: string, display: boolean) => string) | undefined;
+  renderIcon?: (icon: string) => string | null;
+  // the html goes in a file for other programs to read rather than on morrow's own screen
+  toFile?: boolean;
 }
 
 const MARK_TAGS: Record<string, [string, string]> = {
@@ -265,6 +290,35 @@ function wrapMarks(html: string, marks: DocMark[] = []): string {
     }
   }
   return out;
+}
+
+// the comments on a page, listed under it the way notion's export has them: the line each is on with its
+// words marked, when it was written and what it says. only for a page saved as a file by whoever wrote it,
+// a published site leaves them out
+export function commentsHtml(doc: DocNode, context: RenderContext): string {
+  const threads = commentThreads(doc);
+  if (!threads.length) return '';
+  const time = (at: number | null) =>
+    at === null
+      ? ''
+      : `<time datetime="${new Date(at).toISOString()}" style="font-size:0.8em">${escape(
+          new Date(at).toLocaleString('en-US', { dateStyle: 'medium', timeStyle: 'short' }),
+        )}</time>`;
+  const listed = threads.map(({ block, comments }) => {
+    const id = comments[0]!.id;
+    const words = (block.content ?? []).map((node) => {
+      const html = inline([node], context);
+      return node.marks?.some((mark) => commentOf(mark)?.id === id)
+        ? `<mark class="highlight-yellow_background">${html}</mark>`
+        : html;
+    });
+    const notes = comments.map(
+      (comment) =>
+        `<li><div><span>${time(comment.time)}</span></div><div style="padding:0.2em">${docToHtml({ type: 'doc', content: comment.body }, context)}</div><div style="padding:0.3em"></div></li>`,
+    );
+    return `<div><p style="padding:0.2em"><b>Block text</b>: ${words.join('').replace(/<\/mark><mark class="highlight-yellow_background">/g, '')}</p><ul class="toggle">${notes.join('')}</ul></div>`;
+  });
+  return `<span class="sans" style="font-size:14px;padding-top:2em"><details open="" style="padding-top:1em"><summary style="font-weight:600;font-size:1.25em;line-height:1.3;margin:0">Inline comments</summary><div class="indented">${listed.join('')}</div></details></span>`;
 }
 
 function formatDate(key: string): string {
@@ -345,8 +399,8 @@ const PRISM_NAMES: Record<string, string> = {
   html: 'markup',
   xml: 'markup',
   svg: 'markup',
-  plaintext: 'none',
-  text: 'none',
+  text: 'plaintext',
+  none: 'plaintext',
 };
 
 // a block's background picked in morrow, as notion's class for it
@@ -354,6 +408,11 @@ const background = (node: DocNode) => {
   const color = notionColor(node.attrs?.backgroundColor);
   return color ? `block-color-${color}_background` : '';
 };
+// where the words of a line are set, which a line has a style for as notion has no such thing
+const alignment = (node: DocNode) =>
+  ['center', 'right', 'justify'].includes(String(node.attrs?.align))
+    ? ` style="text-align:${String(node.attrs!.align)}"`
+    : '';
 // a merged cell's rows and columns, left out for a cell of its own
 const spans = (cell: DocNode) =>
   (['colspan', 'rowspan'] as const)
@@ -401,23 +460,47 @@ const CALLOUT_COLORS: Record<string, string> = {
 
 export function docToHtml(doc: DocNode, context: RenderContext): string {
   const ids = headingIds(doc);
+  // an item's one line sits right in it, with any list under it after that. lines of their own keep their
+  // paragraphs, as does one with a colour or a side of its own
+  const itemHtml = (node: DocNode): string => {
+    const [first, ...rest] = node.content ?? [];
+    const plain =
+      first?.type === 'paragraph' &&
+      !background(first) &&
+      !alignment(first) &&
+      !rest.some((child) => child.type === 'paragraph');
+    if (!plain) return (node.content ?? []).map(block).join('\n');
+    return [inline(first.content, context), ...rest.map(block)].join('');
+  };
+  // lines in a cell are kept apart by a break, lists are lists
+  const cellHtml = (node: DocNode): string => {
+    let html = '';
+    let line = false;
+    for (const child of node.content ?? []) {
+      const words = child.type === 'paragraph';
+      if (words && line) html += '<br>';
+      html += words ? inline(child.content, context) : block(child);
+      line = words;
+    }
+    return html;
+  };
   const block = (node: DocNode): string => {
     const children = () => (node.content ?? []).map(block).join('\n');
     switch (node.type) {
       case 'paragraph':
-        return `<p dir="auto"${classes(background(node))}>${inline(node.content, context)}</p>`;
+        return `<p dir="auto"${classes(background(node))}${alignment(node)}>${inline(node.content, context)}</p>`;
       case 'heading': {
         // headings keep their own level, the page's title is its only h1 above them
         const level = Math.min(6, Math.max(1, Number(node.attrs?.level ?? 1)));
         const id = ids.get(node);
-        return `<h${level} dir="auto"${id ? ` id="${id}"` : ''}${classes(background(node))}>${inline(node.content, context)}</h${level}>`;
+        return `<h${level} dir="auto"${id ? ` id="${id}"` : ''}${classes(background(node))}${alignment(node)}>${inline(node.content, context)}</h${level}>`;
       }
       case 'bulletList':
         return `<ul class="bulleted-list">${children()}</ul>`;
       case 'orderedList':
         return `<ol class="numbered-list" start="${Number(node.attrs?.start ?? 1) || 1}"${node.attrs?.type === 'a' ? ' type="a"' : ''}>${children()}</ol>`;
       case 'listItem':
-        return `<li dir="auto"${classes(background(node))}>${children()}</li>`;
+        return `<li dir="auto"${classes(background(node))}>${itemHtml(node)}</li>`;
       case 'taskList':
         return `<ul class="to-do-list">${children()}</ul>`;
       case 'taskItem': {
@@ -435,21 +518,29 @@ export function docToHtml(doc: DocNode, context: RenderContext): string {
           typeof node.attrs?.title === 'string' && node.attrs.title
             ? `<p class="callout-title">${escape(node.attrs.title)}</p>`
             : '';
-        const tone = String(node.attrs?.tone ?? 'note');
-        const color =
-          notionColor(node.attrs?.backgroundColor) ?? CALLOUT_COLORS[tone] ?? CALLOUT_COLORS.note!;
-        const icon =
-          typeof node.attrs?.icon === 'string' &&
-          node.attrs.icon !== 'none' &&
-          !/^(icon|emoji):/.test(node.attrs.icon)
-            ? `<div class="icon">${escape(node.attrs.icon)}</div>`
-            : '';
-        return `<aside class="callout tone-${escape(tone)} block-color-${color}_background" data-notion-callout="" data-notion-callout-background="${color}_background">${icon}<div class="callout-body">${title}${children()}</div></aside>`;
+        const tone = (CALLOUT_TONES as readonly string[]).includes(String(node.attrs?.tone))
+          ? (node.attrs!.tone as CalloutTone)
+          : 'note';
+        const color = notionColor(node.attrs?.backgroundColor) ?? CALLOUT_COLORS[tone]!;
+        // its own icon, or the one its type has in the app
+        const own = calloutIcon(node.attrs?.icon) ?? calloutEmoji(String(node.attrs?.kind ?? tone), tone);
+        const drawn = own === 'none' ? '' : iconHtml(own, context.renderIcon);
+        const emoji = /^(icon|emoji):/.test(own) ? '' : ` data-emoji="${escape(own)}"`;
+        const icon = drawn
+          ? `<div class="callout-icon"><span class="icon"${emoji}>${drawn}</span></div>`
+          : '';
+        const named = drawn ? ` data-notion-callout-icon="${escape(own)}"` : '';
+        const bare = node.attrs?.border === true && !notionColor(node.attrs?.backgroundColor);
+        const look = bare ? 'is-border block-color-default' : `block-color-${color}_background`;
+        return `<aside class="callout tone-${tone} ${look}" data-notion-callout="" data-notion-callout-background="${bare ? 'default' : `${color}_background`}"${named}>${icon}<div class="callout-body">${title}${children()}</div></aside>`;
       }
       case 'columns':
-        return `<div class="column-list columns" style="--columns:${(node.content ?? []).length}">${children()}</div>`;
-      case 'column':
-        return `<div class="column">${children()}</div>`;
+        return `<div class="column-list columns">${children()}</div>`;
+      case 'column': {
+        // a column dragged wider or narrower keeps its share of the row
+        const width = columnWidth(node.attrs?.width);
+        return `<div class="column"${width === null ? '' : ` style="flex-grow:${width}"`}>${children()}</div>`;
+      }
       case 'tabs': {
         // radio buttons pick the tab, so they work with no script
         const group = `tabs-${++tabGroups}`;
@@ -488,31 +579,49 @@ export function docToHtml(doc: DocNode, context: RenderContext): string {
         const id = summary ? ids.get(summary) : undefined;
         const heading =
           level >= 1 && level <= 6 ? `<h${level}${id ? ` id="${id}"` : ''}>${title}</h${level}>` : title;
-        return `<details class="toggle"${node.attrs?.open === false ? '' : ' open'}><summary dir="auto">${heading}</summary><div class="indented">${(content?.content ?? []).map(block).join('\n')}</div></details>`;
+        // paper can't open a toggle, so in a file they are all open
+        const open = context.toFile || node.attrs?.open !== false;
+        return `<details class="toggle"${open ? ' open' : ''}><summary dir="auto">${heading}</summary><div class="indented">${(content?.content ?? []).map(block).join('\n')}</div></details>`;
       }
       case 'codeBlock': {
         const raw = typeof node.attrs?.language === 'string' ? node.attrs.language.toLowerCase() : '';
-        const language = raw ? (PRISM_NAMES[raw] ?? raw) : 'none';
+        const language = escape(raw ? (PRISM_NAMES[raw] ?? raw) : 'plaintext');
         const code = escape((node.content ?? []).map((child) => child.text ?? '').join(''));
-        return `<pre class="code code-wrap"><code class="language-${escape(language)}" data-notion-code-syntax="${escape(language)}">${code}</code></pre>`;
+        // the wrapping is said on the code itself in a file, a prism theme has rules of its own for the class
+        const wrap = context.toFile ? ' style="white-space:pre-wrap;word-break:break-all"' : '';
+        const syntax = language === 'plaintext' ? '' : ` data-notion-code-syntax="${language}"`;
+        const pre = `<pre class="code code-wrap language-${language}" tabindex="0"><code${wrap} class="language-${language}"${syntax}>${code}</code></pre>`;
+        const caption = String(node.attrs?.caption ?? '').trim();
+        return caption ? `<figure>${pre}<figcaption>${escape(caption)}</figcaption></figure>` : pre;
       }
       case 'blockMath': {
         const latex = String(node.attrs?.latex ?? '');
         const math = context.renderMath ? context.renderMath(latex, true) : `<pre>${escape(latex)}</pre>`;
-        return `<figure class="equation"><div class="equation-container"><span class="katex-display">${math}</span></div></figure>`;
+        // katex says so itself on what it renders
+        const shown = math.includes('class="katex-display')
+          ? math
+          : `<span class="katex-display">${math}</span>`;
+        return `<figure class="equation"><div class="equation-container">${shown}</div></figure>`;
       }
       case 'rawBlock':
         return `<pre class="raw">${escape(String(node.attrs?.text ?? ''))}</pre>`;
       case 'horizontalRule':
         return '<hr>';
-      case 'table':
-        return `<div class="table"><table class="simple-table">${children()}</table></div>`;
+      case 'table': {
+        // a first row of nothing but headers is the table's head
+        const rows = node.content ?? [];
+        const cells = rows[0]?.content ?? [];
+        const headed = cells.length > 0 && cells.every((cell) => cell.type === 'tableHeader');
+        const head = headed ? `<thead class="simple-table-header">${block(rows[0]!)}</thead>` : '';
+        const body = (headed ? rows.slice(1) : rows).map(block).join('\n');
+        return `<div class="table"><table class="simple-table">${head}<tbody>${body}</tbody></table></div>`;
+      }
       case 'tableRow':
         return `<tr>${children()}</tr>`;
       case 'tableHeader':
-        return `<th${classes(background(node))}${spans(node)}>${(node.content ?? []).map((child) => inline(child.content, context)).join('<br>')}</th>`;
+        return `<th${classes('simple-table-header-color', 'simple-table-header', background(node))}${spans(node)}>${cellHtml(node)}</th>`;
       case 'tableCell':
-        return `<td${classes(background(node))}${spans(node)}>${(node.content ?? []).map((child) => inline(child.content, context)).join('<br>')}</td>`;
+        return `<td${classes(background(node))}${spans(node)}>${cellHtml(node)}</td>`;
       case 'image': {
         const alt = escape(String(node.attrs?.alt ?? ''));
         if (typeof node.attrs?.fileId === 'string') {
@@ -524,7 +633,17 @@ export function docToHtml(doc: DocNode, context: RenderContext): string {
           const caption = node.attrs?.caption
             ? `<figcaption>${escape(String(node.attrs.caption))}</figcaption>`
             : '';
-          return `<figure class="image${align}"><a href="${src}"><img${style} src="${src}" alt="${alt}"></a>${caption}</figure>`;
+          // a picture held in the file itself has nowhere to link to, and would be in there twice
+          const picture = `<img${style} src="${src}" alt="${alt}">`;
+          const page = picturePage(node);
+          const link = String(node.attrs?.link ?? '');
+          const to = page ? context.href(page) : SAFE_HREF.test(link) ? escape(link) : null;
+          const linked = to
+            ? `<a href="${to}"${page ? '' : ' rel="noopener noreferrer"'}>${picture}</a>`
+            : src.startsWith('data:')
+              ? picture
+              : `<a href="${src}">${picture}</a>`;
+          return `<figure class="image${align}">${linked}${caption}</figure>`;
         }
         // a published page never loads anything from elsewhere, remote images become links
         const src = typeof node.attrs?.src === 'string' ? node.attrs.src : '';
@@ -557,77 +676,144 @@ export function docToHtml(doc: DocNode, context: RenderContext): string {
 export function databaseHtml(state: WorkspaceState, page: PageMeta, context: RenderContext): string {
   const database = page.database!;
   const rows = rowsOf(state, page.id);
+  const about =
+    database.description && !database.hideDescription
+      ? `<p>${escape(database.description).replace(/\n/g, '<br>')}</p>\n`
+      : '';
   const head = `<tr><th>Name</th>${database.properties.map((prop) => `<th>${escape(prop.name)}</th>`).join('')}</tr>`;
   const body = rows
     .map((row) => {
       const target = context.href(row.id);
       const title = escape(displayTitle(row));
       const cells = database.properties
-        .map((prop) => `<td>${escape(formatValue(prop, valueOf(row, prop.id, database)))}</td>`)
+        .map((prop) => {
+          const value = valueOf(row, prop.id, database);
+          const text = escape(formatValue(prop, value));
+          // an email or a phone number opens the reader's mail or call app, a place opens it on the map
+          const href = prop.type === 'place' ? mapsUrl(value) : contactHref(prop.type, value);
+          const rel = href?.startsWith('https:') ? ' rel="noopener noreferrer"' : '';
+          return `<td>${href ? `<a href="${escape(href)}"${rel}>${text}</a>` : text}</td>`;
+        })
         .join('');
       return `<tr><td>${target ? `<a href="${target}">${title}</a>` : title}</td>${cells}</tr>`;
     })
     .join('');
-  return `<div class="table"><table>${head}${body}</table></div>`;
+  return `${about}<div class="table"><table class="collection-content"><thead>${head}</thead><tbody>${body}</tbody></table></div>`;
+}
+
+// a mind map as a list, each topic indented under the one it belongs to
+function mindMapHtml(data: CanvasData, context: RenderContext): string {
+  const tree = mindTree(data);
+  const byId = new Map(data.nodes.map((node) => [node.id, node]));
+  const list = (ids: string[]): string =>
+    ids.length
+      ? `<ul>${ids
+          .map((id) => `<li>${cardHtml(byId.get(id)!, context)}${list(childrenIn(tree, id))}</li>`)
+          .join('')}</ul>`
+      : '';
+  // the middle topic without words of its own is the page, whose title is above the list
+  return tree.roots
+    .map((id) => {
+      const node = byId.get(id)!;
+      return node.type === 'text' && !node.text.trim() ? list(childrenIn(tree, id)) : list([id]);
+    })
+    .join('');
+}
+
+function drawingHtml(node: Extract<CanvasNode, { type: 'drawing' }>): string {
+  const lines = node.strokes
+    .map((stroke) => {
+      const { path, width, filled } = strokeShape(stroke);
+      const color = escape(inkColor(stroke.color, 'currentColor'));
+      return `<path d="${path}" fill="${filled ? color : 'none'}" stroke="${color}" stroke-width="${width}"${stroke.highlighter ? ' opacity="0.35"' : ''}/>`;
+    })
+    .join('');
+  return `<svg viewBox="0 0 ${node.width} ${node.height}" width="${node.width}" style="max-width:100%;height:auto;display:block" stroke-linecap="round" stroke-linejoin="round">${lines}</svg>`;
+}
+
+function cardHtml(node: CanvasNode, context: RenderContext): string {
+  if (node.type === 'text')
+    return node.text
+      .split('\n')
+      .map((line) => `<p>${escape(line)}</p>`)
+      .join('');
+  if (node.type === 'page') {
+    const target = context.href(node.pageId);
+    const title = escape(context.titleOf(node.pageId) ?? 'Missing page');
+    return target ? `<a href="${target}">${title}</a>` : title;
+  }
+  if (node.type === 'link')
+    return SAFE_HREF.test(node.url)
+      ? `<a href="${escape(node.url)}" rel="noopener noreferrer">${escape(node.url)}</a>`
+      : '';
+  if (node.type === 'file')
+    return `<a href="${context.assetPath(node.file)}">${escape(node.file.split('/').pop() ?? '')}</a>`;
+  return '';
 }
 
 function canvasHtml(doc: DocNode | undefined, context: RenderContext): string {
   const data = canvasFromDoc(doc);
+  if (data.mode === 'mindmap') return mindMapHtml(data, context);
+  const drawings = data.nodes
+    .filter((node) => node.type === 'drawing')
+    .sort((a, b) => a.y - b.y || a.x - b.x)
+    .map(drawingHtml)
+    .join('');
   const cards = data.nodes
-    .filter((node) => node.type !== 'group')
+    .filter((node) => node.type !== 'group' && node.type !== 'drawing')
     .sort((a, b) => a.y - b.y || a.x - b.x)
     .map((node) => {
-      if (node.type === 'text')
-        return `<div class="card">${node.text
-          .split('\n')
-          .map((line) => `<p>${escape(line)}</p>`)
-          .join('')}</div>`;
-      if (node.type === 'page') {
-        const target = context.href(node.pageId);
-        const title = escape(context.titleOf(node.pageId) ?? 'Missing page');
-        return `<div class="card">${target ? `<a href="${target}">${title}</a>` : title}</div>`;
-      }
-      if (node.type === 'link')
-        return SAFE_HREF.test(node.url)
-          ? `<div class="card"><a href="${escape(node.url)}" rel="noopener noreferrer">${escape(node.url)}</a></div>`
-          : '';
-      if (node.type === 'file')
-        return `<div class="card"><a href="${context.assetPath(node.file)}">${escape(node.file.split('/').pop() ?? '')}</a></div>`;
-      return '';
+      const inside = cardHtml(node, context);
+      return inside ? `<div class="card">${inside}</div>` : '';
     })
     .join('');
-  return `<div class="cards">${cards}</div>`;
+  return `${cards || !drawings ? `<div class="cards">${cards}</div>` : ''}${drawings}`;
 }
 
 let tabGroups = 0;
 
-const SITE_CSS = `:root{color-scheme:light;--bg:#fff;--text:#37352f;--muted:#787774;--line:#e9e9e7;--accent:#b04f29;--soft:rgba(55,53,47,.06);--code:#f7f6f3;--font-ui:Inter,ui-sans-serif,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif;--font-serif:'Source Serif 4',Lyon-Text,Georgia,ui-serif,serif;--font-mono:'JetBrains Mono',ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
-*{box-sizing:border-box}body{margin:2em auto;max-width:900px;padding:0 24px;background:var(--bg);color:var(--text);font:16px/1.65 var(--font-serif)}
-body.font-sans{font-family:var(--font-ui)}body.font-mono{font-family:var(--font-mono);font-size:14px}
+// every colour and font as itself rather than a variable, which older webkit engines, such as those that turn a
+// page into a pdf, throw away along with the rule it is in
+const BG = '#fff';
+const TEXT = '#37352f';
+const MUTED = '#787774';
+const LINE = '#e9e9e7';
+const ACCENT = '#b04f29';
+const SOFT = 'rgba(55,53,47,.06)';
+const CODE = '#f7f6f3';
+const UI = "Inter,ui-sans-serif,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif";
+const SERIF = "'Source Serif 4',Lyon-Text,Georgia,ui-serif,serif";
+const MONO = "'JetBrains Mono',ui-monospace,SFMono-Regular,Menlo,Consolas,monospace";
+const SITE_CSS = `:root{color-scheme:light}
+*{box-sizing:border-box}body{margin:2em auto;max-width:900px;background:${BG};color:${TEXT};font-size:16px;line-height:1.65;font-family:${SERIF}}
+body.font-sans{font-family:${UI}}body.font-mono{font-family:${MONO};font-size:14px}
 body.has-nav{margin:0;max-width:none;padding:0;display:grid;grid-template-columns:260px minmax(0,1fr)}
-.site-nav{position:sticky;top:0;height:100vh;overflow:auto;padding:24px 16px;border-right:1px solid var(--line);font:14px/1.5 var(--font-ui)}
-.site-nav ul{list-style:none;margin:0;padding-left:12px}.site-nav>ul{padding:0}.site-nav a{display:block;padding:3px 6px;border-radius:5px;color:var(--muted);text-decoration:none}
-.site-nav a:hover,.site-nav a[aria-current]{background:var(--soft);color:var(--text)}.site-title{font-weight:600;color:var(--text)!important;margin-bottom:12px}
+.site-nav{position:sticky;top:0;height:100vh;overflow:auto;padding:24px 16px;border-right:1px solid ${LINE};font-size:14px;line-height:1.5;font-family:${UI}}
+.site-nav ul{list-style:none;margin:0;padding-left:12px}.site-nav>ul{padding:0}.site-nav a{display:block;padding:3px 6px;border-radius:5px;color:${MUTED};text-decoration:none}
+.site-nav a:hover,.site-nav a[aria-current]{background:${SOFT};color:${TEXT}}.site-title{font-weight:600;color:${TEXT}!important;margin-bottom:12px}
 main{width:100%}.has-nav main{max-width:760px;margin:0 auto;padding:56px 32px}a{color:inherit}
-.page-title{font-family:var(--font-ui);font-size:2.5em;font-weight:700;line-height:1.2;margin:.5em 0 .4em}
+.page-title{font-family:${UI};font-size:2.5em;font-weight:700;line-height:1.2;margin:.5em 0 .4em}
 h1{font-size:1.875em;margin:1.2em 0 .3em}h2{font-size:1.5em;margin:1.1em 0 .3em}h3{font-size:1.25em;margin:1em 0 .2em}h4{font-size:1.1em;margin:1em 0 .2em}h5,h6{font-size:1em;margin:1em 0 .2em}
-h1,h2,h3,h4,h5,h6{font-family:var(--font-ui);font-weight:600;line-height:1.3}.font-serif h1,.font-serif h2,.font-serif h3,.font-serif h4{font-family:var(--font-serif)}.font-mono h1,.font-mono h2,.font-mono h3,.font-mono h4,.font-mono .page-title{font-family:var(--font-mono)}
-.page-link{text-decoration:underline;text-decoration-color:rgba(55,53,47,.4)}.page-link.missing{color:var(--muted);text-decoration:none}
-code,pre{font-family:var(--font-mono);font-size:.85em}code{padding:.15em .35em;border-radius:4px;background:rgba(135,131,120,.15);color:#eb5757}
-pre.code{padding:30px 16px 24px;background:var(--code);border-radius:4px;overflow:auto;tab-size:2}pre.code-wrap{white-space:pre-wrap;word-break:break-all}pre code{padding:0;background:none;color:inherit}
+h1,h2,h3,h4,h5,h6{font-family:${UI};font-weight:600;line-height:1.3}.font-serif h1,.font-serif h2,.font-serif h3,.font-serif h4{font-family:${SERIF}}.font-mono h1,.font-mono h2,.font-mono h3,.font-mono h4,.font-mono .page-title{font-family:${MONO}}
+.page-link{text-decoration:underline;text-decoration-color:rgba(55,53,47,.4)}.page-link.missing{color:${MUTED};text-decoration:none}
+code,pre{font-family:${MONO};font-size:.85em}code{padding:.15em .35em;border-radius:4px;background:rgba(135,131,120,.15);color:#eb5757}
+pre.code{padding:30px 16px 24px;background:${CODE};border-radius:4px;overflow:auto;tab-size:2}pre.code-wrap{white-space:pre-wrap;word-break:break-all}pre code{padding:0;background:none;color:inherit}
+ul,ol{margin:.6em 0;padding-inline-start:1.7em}
 blockquote{margin:.4em 0;padding:0 .9em;border-left:3px solid currentColor;font-size:1em}blockquote.quote-large{font-size:1.2em}
-.callout{display:flex;gap:10px;padding:16px 16px 16px 12px;margin:.6em 0;border-radius:4px}.callout .icon{flex:none;width:1.5em;text-align:center}.callout-body{flex:1;min-width:0}.callout-body>:first-child{margin-top:0}.callout-body>:last-child{margin-bottom:0}.callout-title{font-weight:600;margin:0}
+.callout{display:flex;padding:16px 16px 16px 12px;margin:.6em 0;border-radius:4px}.callout.is-border{border:1px solid rgba(128,128,128,.35)}.callout-icon{flex:none;margin-right:10px;width:1.5em;text-align:center}.callout-body{flex:1;min-width:0}.callout-body>:first-child{margin-top:0}.callout-body>:last-child{margin-bottom:0}.callout-title{font-weight:600;margin:0}
 details.toggle>summary{cursor:pointer}details.toggle>summary>h1,details.toggle>summary>h2,details.toggle>summary>h3,details.toggle>summary>h4{display:inline}.indented{padding-left:1.5em}
 ul.to-do-list{list-style:none;padding-left:0}ul.to-do-list .checkbox{margin:0 .4em 0 0;vertical-align:-.1em}.to-do-children-checked{text-decoration:line-through;opacity:.375}
 .table_of_contents{margin:.5em 0}.table_of_contents-item{padding:2px 0}.table_of_contents-link{color:inherit;opacity:.7;text-decoration:none;border-bottom:1px solid rgba(55,53,47,.18)}.table_of_contents-indent-1{margin-left:1.5em}.table_of_contents-indent-2{margin-left:3em}.table_of_contents-indent-3{margin-left:4.5em}
-.tabs{display:flex;flex-wrap:wrap;margin:1em 0}.tabs>input{position:absolute;opacity:0;pointer-events:none}.tabs>label{font:15px/1.5 var(--font-ui);padding:6px 12px;margin-bottom:-1px;border-bottom:2px solid transparent;color:var(--muted);cursor:pointer}.tabs>input:checked+label{color:var(--text);font-weight:600;border-bottom-color:var(--text)}.tabs>input:focus-visible+label{outline:2px solid var(--accent)}.tab-panel{display:none;width:100%;border-top:1px solid var(--line);padding-top:.4em}.tabs>input:nth-of-type(1):checked~.tab-panel:nth-of-type(1),.tabs>input:nth-of-type(2):checked~.tab-panel:nth-of-type(2),.tabs>input:nth-of-type(3):checked~.tab-panel:nth-of-type(3),.tabs>input:nth-of-type(4):checked~.tab-panel:nth-of-type(4),.tabs>input:nth-of-type(5):checked~.tab-panel:nth-of-type(5),.tabs>input:nth-of-type(6):checked~.tab-panel:nth-of-type(6),.tabs>input:nth-of-type(7):checked~.tab-panel:nth-of-type(7),.tabs>input:nth-of-type(8):checked~.tab-panel:nth-of-type(8),.tabs>input:nth-of-type(9):checked~.tab-panel:nth-of-type(9),.tabs>input:nth-of-type(10):checked~.tab-panel:nth-of-type(10),.tabs>input:nth-of-type(11):checked~.tab-panel:nth-of-type(11),.tabs>input:nth-of-type(12):checked~.tab-panel:nth-of-type(12),.tabs>input:nth-of-type(13):checked~.tab-panel:nth-of-type(13),.tabs>input:nth-of-type(14):checked~.tab-panel:nth-of-type(14),.tabs>input:nth-of-type(15):checked~.tab-panel:nth-of-type(15),.tabs>input:nth-of-type(16):checked~.tab-panel:nth-of-type(16),.tabs>input:nth-of-type(17):checked~.tab-panel:nth-of-type(17),.tabs>input:nth-of-type(18):checked~.tab-panel:nth-of-type(18),.tabs>input:nth-of-type(19):checked~.tab-panel:nth-of-type(19),.tabs>input:nth-of-type(20):checked~.tab-panel:nth-of-type(20){display:block}
-.column-list{display:grid;grid-template-columns:repeat(var(--columns),minmax(0,1fr));gap:2em}
-.table{overflow:auto}table{border-collapse:collapse;font:14px/1.5 var(--font-ui)}th,td{border:1px solid var(--line);padding:6px 10px;text-align:left;vertical-align:top}th{background:#f7f6f3;font-weight:500}
-img{max-width:100%;border-radius:3px}figure{margin:1em 0}figure.image{text-align:center}figcaption{font-size:.875em;color:var(--muted);margin-top:.4em;text-align:left}figure.image-left{text-align:left}figure.image-right{text-align:right}.equation-container{overflow:auto;text-align:center}
+.tabs{display:flex;flex-wrap:wrap;margin:1em 0}.tabs>input{position:absolute;opacity:0;pointer-events:none}.tabs>label{font-size:15px;line-height:1.5;font-family:${UI};padding:6px 12px;margin-bottom:-1px;border-bottom:2px solid transparent;color:${MUTED};cursor:pointer}.tabs>input:checked+label{color:${TEXT};font-weight:600;border-bottom-color:${TEXT}}.tabs>input:focus-visible+label{outline:2px solid ${ACCENT}}.tab-panel{display:none;width:100%;border-top:1px solid ${LINE};padding-top:.4em}.tabs>input:nth-of-type(1):checked~.tab-panel:nth-of-type(1),.tabs>input:nth-of-type(2):checked~.tab-panel:nth-of-type(2),.tabs>input:nth-of-type(3):checked~.tab-panel:nth-of-type(3),.tabs>input:nth-of-type(4):checked~.tab-panel:nth-of-type(4),.tabs>input:nth-of-type(5):checked~.tab-panel:nth-of-type(5),.tabs>input:nth-of-type(6):checked~.tab-panel:nth-of-type(6),.tabs>input:nth-of-type(7):checked~.tab-panel:nth-of-type(7),.tabs>input:nth-of-type(8):checked~.tab-panel:nth-of-type(8),.tabs>input:nth-of-type(9):checked~.tab-panel:nth-of-type(9),.tabs>input:nth-of-type(10):checked~.tab-panel:nth-of-type(10),.tabs>input:nth-of-type(11):checked~.tab-panel:nth-of-type(11),.tabs>input:nth-of-type(12):checked~.tab-panel:nth-of-type(12),.tabs>input:nth-of-type(13):checked~.tab-panel:nth-of-type(13),.tabs>input:nth-of-type(14):checked~.tab-panel:nth-of-type(14),.tabs>input:nth-of-type(15):checked~.tab-panel:nth-of-type(15),.tabs>input:nth-of-type(16):checked~.tab-panel:nth-of-type(16),.tabs>input:nth-of-type(17):checked~.tab-panel:nth-of-type(17),.tabs>input:nth-of-type(18):checked~.tab-panel:nth-of-type(18),.tabs>input:nth-of-type(19):checked~.tab-panel:nth-of-type(19),.tabs>input:nth-of-type(20):checked~.tab-panel:nth-of-type(20){display:block}
+.column-list{display:flex}.column-list>.column{flex:1 1 0;min-width:0}.column-list>.column+.column{margin-left:2em}
+.icon svg,.icon img{width:1em;height:1em;vertical-align:-.125em}
+.table{overflow:auto}table{border-collapse:collapse;font-size:14px;line-height:1.5;font-family:${UI}}th,td{border:1px solid ${LINE};padding:6px 10px;text-align:left;vertical-align:top}th{background:#f7f6f3;font-weight:500}
+img{max-width:100%;border-radius:3px}figure{margin:1em 0}figure.image{text-align:center}figcaption{font-size:.875em;color:${MUTED};margin-top:.4em;text-align:left}figure.image-left{text-align:left}figure.image-right{text-align:right}.equation-container{overflow:auto;text-align:center}
 mark{color:inherit;background:none;border-radius:2px}.highlight-gray,.block-color-gray{color:#787774;fill:#787774}.highlight-gray_background,.block-color-gray_background{background:#f1f1ef}.highlight-brown,.block-color-brown{color:#9f6b53;fill:#9f6b53}.highlight-brown_background,.block-color-brown_background{background:#f4eeee}.highlight-orange,.block-color-orange{color:#d9730d;fill:#d9730d}.highlight-orange_background,.block-color-orange_background{background:#fbecdd}.highlight-yellow,.block-color-yellow{color:#cb912f;fill:#cb912f}.highlight-yellow_background,.block-color-yellow_background{background:#fbf3db}.highlight-teal,.block-color-teal{color:#448361;fill:#448361}.highlight-teal_background,.block-color-teal_background{background:#edf3ec}.highlight-blue,.block-color-blue{color:#337ea9;fill:#337ea9}.highlight-blue_background,.block-color-blue_background{background:#e7f3f8}.highlight-purple,.block-color-purple{color:#9065b0;fill:#9065b0}.highlight-purple_background,.block-color-purple_background{background:#f6f3f9}.highlight-pink,.block-color-pink{color:#c14c8a;fill:#c14c8a}.highlight-pink_background,.block-color-pink_background{background:#faf1f5}.highlight-red,.block-color-red{color:#d44c47;fill:#d44c47}.highlight-red_background,.block-color-red_background{background:#fdebec}
-.tags span{font:13px var(--font-ui);color:var(--muted);background:var(--soft);padding:2px 8px;border-radius:99px}
-.cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:12px}.card{border:1px solid var(--line);border-radius:10px;padding:12px 14px;font:15px/1.5 var(--font-ui)}.card p{margin:0}
-.subpages,.backlinks{margin-top:3em;padding-top:1em;border-top:1px solid var(--line);font:15px/1.6 var(--font-ui)}.subpages h2,.backlinks h2{font-size:13px;text-transform:uppercase;letter-spacing:.05em;color:var(--muted)}
-@media (max-width:800px){body.has-nav{display:block}.site-nav{position:static;height:auto;border-right:0;border-bottom:1px solid var(--line)}.has-nav main{padding:32px 20px}.column-list{display:block}}
+.tags span{font-size:13px;font-family:${UI};color:${MUTED};background:${SOFT};padding:2px 8px;border-radius:99px}
+.cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:12px}.card{border:1px solid ${LINE};border-radius:10px;padding:12px 14px;font-size:15px;line-height:1.5;font-family:${UI}}.card p{margin:0}
+.subpages,.backlinks{margin-top:3em;padding-top:1em;border-top:1px solid ${LINE};font-size:15px;line-height:1.6;font-family:${UI}}.subpages h2,.backlinks h2{font-size:13px;text-transform:uppercase;letter-spacing:.05em;color:${MUTED}}
+@media screen and (max-width:948px){body{margin:2em 24px}}
+@media screen and (max-width:800px){body.has-nav{display:block;margin:0}.site-nav{position:static;height:auto;border-right:0;border-bottom:1px solid ${LINE}}.has-nav main{padding:32px 20px}.column-list{display:block}.column-list>.column+.column{margin-left:0}}
 @media print{body{margin:0;max-width:none}.site-nav{display:none}body.has-nav{display:block}}
 `;

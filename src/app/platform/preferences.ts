@@ -5,6 +5,13 @@ import { COLORS } from '../../core/model';
 import type { ColorName } from '../../core/model';
 import { ATTACHMENT_LAYOUTS } from '../../core/vault/paths';
 import type { AttachmentLayout } from '../../core/vault/paths';
+import {
+  followOpenVault,
+  OPEN_VAULT_KEY,
+  openVaultStorage,
+  splitSharedStorage,
+  vaultKey,
+} from './vaultStorage';
 
 export type ThemePreference = 'system' | 'light' | 'dark';
 export type WritingFont = 'serif' | 'sans' | 'mono';
@@ -20,6 +27,8 @@ export interface Reminder {
   at: number;
   // a reminder on a repeating date sets the next one when it goes off, see core/repeat
   repeat?: string;
+  // the words of the task it is for, so tasks on the same day keep their own. none for a date's own reminder
+  task?: string;
 }
 // what morrow shows when it opens: today's note, the home page, or where you left off
 export type StartPage = 'today' | 'home' | 'last';
@@ -43,6 +52,7 @@ export const SIDEBAR_MODULES = [
   'import',
   'archive',
   'trash',
+  'notifications',
 ] as const;
 export type SidebarModule = (typeof SIDEBAR_MODULES)[number];
 // everything in the sidebar in the order it is shown, in three groups: the links at the top, the sections
@@ -50,7 +60,7 @@ export type SidebarModule = (typeof SIDEBAR_MODULES)[number];
 export const SIDEBAR_GROUPS = {
   top: ['search', 'home', 'daily', 'tasks', 'templates', 'review', 'tags', 'graph', 'files', 'assistant'],
   sections: ['favorites', 'custom', 'pages'],
-  bottom: ['import', 'archive', 'trash', 'settings'],
+  bottom: ['import', 'archive', 'trash', 'notifications', 'settings'],
 } as const;
 export type SidebarItem =
   | (typeof SIDEBAR_GROUPS.top)[number]
@@ -95,6 +105,8 @@ export interface Preferences {
   sidebarWidth: number;
   assistantWidth: number;
   expanded: string[];
+  // sidebar sections folded away to their name, favorites, pages or the id of one of your own
+  foldedSections: string[];
   accent: Accent;
   // a colour of your own for the accent, used while accent is custom
   accentColor: string;
@@ -119,6 +131,8 @@ export interface Preferences {
   backlinksSection: FooterSection;
   // the button that looks for this page's title written in other pages without a link
   mentionsButton: boolean;
+  // how many words and characters are selected, in the corner of the window
+  selectionCount: boolean;
   // how many rows a database view shows at first once it has more, 0 for all of them
   databaseLimit: number;
   // pages in the trash longer than this many days are deleted for good, 0 keeps them until emptied
@@ -126,7 +140,8 @@ export interface Preferences {
   // where new pictures and files go: beside the note they were added to, in a folder of the note's own, or in
   // the vault's one attachments folder
   attachmentFolder: AttachmentLayout;
-  // reminders set on dates in pages, shown by this computer when they are due
+  // reminders from before they were kept with their vault in .morrow/reminders.json. each moves there when
+  // its vault opens, the ones of other vaults wait here for theirs
   reminders: Reminder[];
   // how much of a split tab the first side takes
   splitShare: number;
@@ -135,6 +150,8 @@ export interface Preferences {
   onboarded: boolean;
   // the day calendars start their weeks on, 0 for sunday, 1 for monday, 6 for saturday
   weekStart: WeekStart;
+  // the icon picked last for a callout, which new ones start with. none for no icon, null for their type's own
+  calloutIcon: string | null;
   dateFormat: DateFormat;
   // the time zone reminders go off in, null for the one this computer is in
   timeZone: string | null;
@@ -202,7 +219,21 @@ export interface Preferences {
   lastColor: { kind: 'text' | 'bg'; color: ColorName } | null;
 }
 
+// kept for each vault on its own, see vaultStorage. the ones under the plain name are from before that, and
+// what a vault without its own starts from
 const KEY = 'morrow.preferences';
+// what is about morrow on this computer rather than a vault, the same whichever one is open
+const SHARED = ['onboarded', 'checkUpdates', 'mcpEnabled'] as const;
+// what is about a vault's own pages, left behind when another vault starts from its settings
+const OF_PAGES = [
+  'expanded',
+  'foldedSections',
+  'canvasSizes',
+  'pageWidths',
+  'hiddenOutlines',
+  'shownOutlines',
+  'reminders',
+] as const;
 
 function defaultLocale(): SupportedLocale {
   if (typeof navigator !== 'undefined') {
@@ -227,6 +258,7 @@ const defaults: Preferences = {
   sidebarWidth: 264,
   assistantWidth: 380,
   expanded: [],
+  foldedSections: [],
   accent: 'ember',
   accentColor: '#c0582f',
   textScale: 1,
@@ -240,6 +272,7 @@ const defaults: Preferences = {
   subpagesSection: 'open',
   backlinksSection: 'open',
   mentionsButton: true,
+  selectionCount: true,
   databaseLimit: 100,
   trashDays: 0,
   attachmentFolder: 'beside',
@@ -248,6 +281,7 @@ const defaults: Preferences = {
   startPage: 'today',
   onboarded: false,
   weekStart: 1,
+  calloutIcon: null,
   dateFormat: 'relative',
   timeZone: null,
   autoDaily: true,
@@ -314,6 +348,24 @@ function readCanvasSizes(raw: unknown): Record<string, CanvasSize> {
   return sizes;
 }
 
+// reminders as kept, any that is not one is let go. a task can have several, a day and a week early and when
+// it starts
+export function readReminderList(raw: unknown): Reminder[] {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .filter(
+      (item: Partial<Reminder> | null): item is Reminder =>
+        !!item &&
+        typeof item.id === 'string' &&
+        typeof item.pageId === 'string' &&
+        typeof item.date === 'string' &&
+        typeof item.at === 'number' &&
+        (item.repeat === undefined || typeof item.repeat === 'string') &&
+        (item.task === undefined || typeof item.task === 'string'),
+    )
+    .slice(0, 2000);
+}
+
 // an order saved before an item existed gets it in its usual place
 function readSidebarOrder(raw: unknown): SidebarItem[] {
   const all = [...SIDEBAR_GROUPS.top, ...SIDEBAR_GROUPS.sections, ...SIDEBAR_GROUPS.bottom] as SidebarItem[];
@@ -350,18 +402,21 @@ export function tidySidebarOrder(order: SidebarItem[]): SidebarItem[] {
     .map(({ item }) => item);
 }
 
-function read(): Preferences {
-  try {
-    return parsePreferences(localStorage.getItem(KEY));
-  } catch {
-    return defaults;
-  }
+// the open vault's settings as they were saved, with the shared ones as any vault last left them
+function saved(): Partial<Preferences> | null {
+  const shared = JSON.parse(localStorage.getItem(KEY) ?? 'null') as Partial<Preferences> | null;
+  const own = JSON.parse(localStorage.getItem(vaultKey(KEY)) ?? 'null') as Partial<Preferences> | null;
+  if (!own || !shared) return own ?? shared;
+  return {
+    ...own,
+    ...Object.fromEntries(SHARED.flatMap((key) => (key in shared ? [[key, shared[key]]] : []))),
+  };
 }
 
-function parsePreferences(raw: string | null): Preferences {
+function read(): Preferences {
   try {
-    if (!raw) return defaults;
-    const parsed = JSON.parse(raw) as Partial<Preferences>;
+    const parsed = saved();
+    if (!parsed) return defaults;
     return {
       locale: ['en', 'es', 'pt', 'ru', 'ko'].includes(parsed.locale as SupportedLocale)
         ? (parsed.locale as SupportedLocale)
@@ -392,19 +447,11 @@ function parsePreferences(raw: string | null): Preferences {
       expanded: Array.isArray(parsed.expanded)
         ? parsed.expanded.filter((id) => typeof id === 'string').slice(0, 2000)
         : [],
-      canvasSizes: readCanvasSizes(parsed.canvasSizes),
-      reminders: Array.isArray(parsed.reminders)
-        ? parsed.reminders
-            .filter(
-              (item) =>
-                item &&
-                typeof item.id === 'string' &&
-                typeof item.pageId === 'string' &&
-                typeof item.date === 'string' &&
-                typeof item.at === 'number',
-            )
-            .slice(0, 500)
+      foldedSections: Array.isArray(parsed.foldedSections)
+        ? parsed.foldedSections.filter((id) => typeof id === 'string').slice(0, 100)
         : [],
+      canvasSizes: readCanvasSizes(parsed.canvasSizes),
+      reminders: readReminderList(parsed.reminders),
       trashDays: ([30, 60, 90] as const).find((days) => days === parsed.trashDays) ?? 0,
       attachmentFolder: ATTACHMENT_LAYOUTS.find((layout) => layout === parsed.attachmentFolder) ?? 'beside',
       outlines: parsed.outlines !== false,
@@ -414,6 +461,7 @@ function parsePreferences(raw: string | null): Preferences {
       subpagesSection: FOOTER_SECTIONS.find((value) => value === parsed.subpagesSection) ?? 'open',
       backlinksSection: FOOTER_SECTIONS.find((value) => value === parsed.backlinksSection) ?? 'open',
       mentionsButton: parsed.mentionsButton !== false,
+      selectionCount: parsed.selectionCount !== false,
       databaseLimit: [0, 25, 50, 100, 200, 500].includes(parsed.databaseLimit as number)
         ? (parsed.databaseLimit as number)
         : 100,
@@ -434,6 +482,7 @@ function parsePreferences(raw: string | null): Preferences {
       onboarded: parsed.onboarded !== false,
       autoDaily: parsed.autoDaily !== false,
       weekStart: ([0, 1, 6] as const).find((day) => day === parsed.weekStart) ?? 1,
+      calloutIcon: typeof parsed.calloutIcon === 'string' ? parsed.calloutIcon : null,
       dateFormat: DATE_FORMATS.find((format) => format === parsed.dateFormat) ?? 'relative',
       timeZone:
         typeof parsed.timeZone === 'string' && validTimeZone(parsed.timeZone) ? parsed.timeZone : null,
@@ -559,37 +608,65 @@ export function setPreferences(patch: Partial<Preferences>): void {
   }
   if ('spellcheck' in patch) applySpellcheck(current.spellcheck);
   try {
-    localStorage.setItem(KEY, JSON.stringify(current));
+    localStorage.setItem(vaultKey(KEY), JSON.stringify(current));
+    if (SHARED.some((key) => key in patch)) {
+      const shared = JSON.parse(localStorage.getItem(KEY) ?? 'null') as Partial<Preferences> | null;
+      const now = Object.fromEntries(SHARED.map((key) => [key, current[key]]));
+      localStorage.setItem(KEY, JSON.stringify({ ...shared, ...now }));
+    }
   } catch {
     // storage can be unavailable, the preference still applies for this session
   }
   for (const listener of listeners) listener();
 }
 
-// keep shared appearance/language settings in sync across windows while leaving per-window layout local
-export function applyStoragePreferences(raw: string | null): void {
-  if (!raw) return;
+function reread(keepLayout = false): void {
   const local = current;
-  const incoming = loadFrom(raw);
-  current = {
-    ...incoming,
-    sidebarOpen: local.sidebarOpen,
-    assistantOpen: local.assistantOpen,
-    splitShare: local.splitShare,
-  };
+  current = read();
+  if (keepLayout) {
+    current = {
+      ...current,
+      sidebarOpen: local.sidebarOpen,
+      assistantOpen: local.assistantOpen,
+      splitShare: local.splitShare,
+    };
+  }
   if (current.spellcheck !== local.spellcheck) applySpellcheck(current.spellcheck);
   for (const listener of listeners) listener();
 }
 
-function loadFrom(raw: string): Preferences {
-  return parsePreferences(raw);
+// the settings of the vault that opened. the window starts with those of the one open last, which is
+// nearly always the same one
+export function openPreferences(vault: string, known: string[]): void {
+  splitSharedStorage(known, vault, KEY, 'morrow.tabs');
+  openVaultStorage(vault);
+  reread();
 }
 
-if (typeof window !== 'undefined') {
-  window.addEventListener('storage', (event) => {
-    if (event.key === KEY && event.newValue) applyStoragePreferences(event.newValue);
-  });
+// a vault opened for the first time starts from the settings in use, and keeps its own from then on
+export function startPreferences(vault: string): void {
+  try {
+    if (localStorage.getItem(vaultKey(KEY, vault)) !== null) return;
+    const start: Partial<Preferences> = { ...current };
+    for (const key of OF_PAGES) delete start[key];
+    localStorage.setItem(vaultKey(KEY, vault), JSON.stringify(start));
+  } catch {
+    // it starts from the usual settings
+  }
 }
+
+// a window that stays open behind the main one, the quick capture box, takes on what changes there
+if (typeof window !== 'undefined')
+  window.addEventListener('storage', (event) => {
+    if (event.key === null || event.key === OPEN_VAULT_KEY) {
+      if (window.__MORROW_CAPTURE__) {
+        followOpenVault();
+        reread();
+      }
+    } else if (event.key === KEY || event.key === vaultKey(KEY)) {
+      reread(true);
+    }
+  });
 
 // called whenever a preference changes, outside react
 export function subscribePreferences(listener: () => void): () => void {

@@ -1,6 +1,6 @@
 [package]
 name = "morrow"
-version = "2.4.0"
+version = "2.5.1"
 description = "A free, open source, local first workspace for notes, databases and canvases."
 authors = ["Aarav Gupta"]
 license = "Apache-2.0"
@@ -29,6 +29,8 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 futures-util = "0.3"
 notify = "6"
 sha2 = "0.10"
+# unpacks the files of a zip being imported. several of the others bring it along already
+flate2 = "1"
 hkdf = "0.12"
 pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
 aes-gcm = "0.10"

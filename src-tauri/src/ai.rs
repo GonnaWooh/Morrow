@@ -1,6 +1,6 @@
 // the optional assistant: off until someone adds their own key. the key stays in this process and the
 // system keychain, the page only ever sees the conversation
-use crate::paths;
+use crate::{paths, search};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -14,6 +14,8 @@ const MAX_PAUSES: usize = 5;
 const ANTHROPIC: &str = "https://api.anthropic.com/v1";
 const KEYCHAIN_SERVICE: &str = "Morrow";
 const KEYCHAIN_USER: &str = "assistant";
+// how the web is searched when nothing else was picked: the model's own search, or exa for those without one
+const SEARCH_AUTO: &str = "auto";
 
 struct Provider {
     id: &'static str,
@@ -25,7 +27,7 @@ struct Provider {
     key_url: &'static str,
 }
 
-const PROVIDERS: [Provider; 6] = [
+const PROVIDERS: [Provider; 7] = [
     Provider {
         id: "anthropic",
         label: "Claude",
@@ -67,6 +69,14 @@ const PROVIDERS: [Provider; 6] = [
         key_url: "https://console.groq.com/keys",
     },
     Provider {
+        id: "opencode",
+        label: "OpenCode",
+        base_url: "https://opencode.ai/inference/openai/v1",
+        needs_key: true,
+        default_model: "",
+        key_url: "https://opencode.ai/console",
+    },
+    Provider {
         id: "custom",
         label: "Other",
         base_url: "http://localhost:11434/v1",
@@ -88,6 +98,8 @@ struct Stored {
     provider: String,
     model: String,
     base_url: String,
+    search: String,
+    search_url: String,
 }
 
 struct State {
@@ -95,12 +107,15 @@ struct State {
     // the key read from the keychain, or the only copy when there is no keychain
     key: Option<Option<String>>,
     keychain: Option<bool>,
+    // the keys for searching the web, by who does it
+    search_keys: Option<HashMap<String, Option<String>>>,
 }
 
 static STATE: Mutex<State> = Mutex::new(State {
     stored: None,
     key: None,
     keychain: None,
+    search_keys: None,
 });
 static RUNNING: Mutex<Option<HashMap<String, oneshot::Sender<()>>>> = Mutex::new(None);
 
@@ -113,23 +128,23 @@ fn settings_file() -> PathBuf {
 mod keychain {
     use super::{KEYCHAIN_SERVICE, KEYCHAIN_USER};
 
-    fn entry() -> Option<keyring::Entry> {
-        keyring::Entry::new(KEYCHAIN_SERVICE, KEYCHAIN_USER).ok()
+    fn entry(user: &str) -> Option<keyring::Entry> {
+        keyring::Entry::new(KEYCHAIN_SERVICE, user).ok()
     }
 
     // a keychain counts when it answers, even to say there is no key in it yet
     pub fn works() -> bool {
-        entry().is_some_and(|entry| {
+        entry(KEYCHAIN_USER).is_some_and(|entry| {
             matches!(entry.get_password(), Ok(_) | Err(keyring::Error::NoEntry))
         })
     }
 
-    pub fn read() -> Option<String> {
-        entry().and_then(|entry| entry.get_password().ok())
+    pub fn read(user: &str) -> Option<String> {
+        entry(user).and_then(|entry| entry.get_password().ok())
     }
 
-    pub fn write(key: Option<&str>) {
-        if let Some(entry) = entry() {
+    pub fn write(user: &str, key: Option<&str>) {
+        if let Some(entry) = entry(user) {
             let _ = match key {
                 Some(key) => entry.set_password(key),
                 None => entry.delete_credential(),
@@ -141,30 +156,82 @@ mod keychain {
 // a phone keeps it in the app's own storage, which no other app can read
 #[cfg(mobile)]
 mod keychain {
-    fn file() -> std::path::PathBuf {
-        crate::paths::data_dir().join("assistant-key")
+    // the model's key was here before the others were
+    fn file(user: &str) -> std::path::PathBuf {
+        crate::paths::data_dir().join(format!("{user}-key"))
     }
 
     pub fn works() -> bool {
         true
     }
 
-    pub fn read() -> Option<String> {
-        std::fs::read_to_string(file())
+    pub fn read(user: &str) -> Option<String> {
+        std::fs::read_to_string(file(user))
             .ok()
             .filter(|key| !key.is_empty())
     }
 
-    pub fn write(key: Option<&str>) {
+    pub fn write(user: &str, key: Option<&str>) {
         let _ = match key {
-            Some(key) => crate::paths::write_atomic_plain(&file(), key.as_bytes()),
-            None => std::fs::remove_file(file()),
+            Some(key) => crate::paths::write_atomic_plain(&file(user), key.as_bytes()),
+            None => std::fs::remove_file(file(user)),
         };
     }
 }
 
 fn keychain_works(state: &mut State) -> bool {
     *state.keychain.get_or_insert_with(keychain::works)
+}
+
+fn search_provider(id: &str) -> String {
+    search::PROVIDERS
+        .iter()
+        .find(|known| **known == id)
+        .unwrap_or(&SEARCH_AUTO)
+        .to_string()
+}
+
+// who answers a search, and so whose key is asked for: exa when nothing was picked
+fn searched_by(stored: &Stored) -> &str {
+    if stored.search == SEARCH_AUTO {
+        "exa"
+    } else {
+        &stored.search
+    }
+}
+
+fn search_key(state: &mut State, provider: &str) -> Option<String> {
+    // a searxng of one's own has no key
+    if provider == "searxng" {
+        return None;
+    }
+    if let Some(key) = state
+        .search_keys
+        .as_ref()
+        .and_then(|keys| keys.get(provider))
+    {
+        return key.clone();
+    }
+    let key = if keychain_works(state) {
+        keychain::read(&format!("{KEYCHAIN_USER}-{provider}"))
+    } else {
+        None
+    };
+    state
+        .search_keys
+        .get_or_insert_with(HashMap::new)
+        .insert(provider.to_string(), key.clone());
+    key
+}
+
+fn set_search_key(state: &mut State, provider: &str, key: Option<String>) {
+    if keychain_works(state) {
+        keychain::write(&format!("{KEYCHAIN_USER}-{provider}"), key.as_deref());
+    }
+    state
+        .search_keys
+        .get_or_insert_with(HashMap::new)
+        .insert(provider.to_string(), key);
 }
 
 fn load(state: &mut State) -> Stored {
@@ -183,6 +250,8 @@ fn load(state: &mut State) -> Stored {
             .as_str()
             .unwrap_or(provider.base_url)
             .to_string(),
+        search: search_provider(raw["search"].as_str().unwrap_or_default()),
+        search_url: raw["searchUrl"].as_str().unwrap_or_default().to_string(),
     };
     state.stored = Some(stored.clone());
     stored
@@ -193,6 +262,8 @@ fn save(state: &mut State, stored: Stored) -> Result<(), String> {
         "provider": stored.provider,
         "model": stored.model,
         "baseUrl": stored.base_url,
+        "search": stored.search,
+        "searchUrl": stored.search_url,
     }))
     .map_err(|error| error.to_string())?;
     state.stored = Some(stored);
@@ -211,7 +282,7 @@ fn read_key(state: &mut State) -> Option<String> {
         return key.clone();
     }
     let key = if keychain_works(state) {
-        keychain::read()
+        keychain::read(KEYCHAIN_USER)
     } else {
         None
     };
@@ -222,6 +293,7 @@ fn read_key(state: &mut State) -> Option<String> {
 fn public_settings(state: &mut State) -> Value {
     let stored = load(state);
     let has_key = read_key(state).is_some();
+    let has_search_key = search_key(state, searched_by(&stored)).is_some();
     let providers: Vec<Value> = PROVIDERS
         .iter()
         .map(|provider| {
@@ -242,6 +314,11 @@ fn public_settings(state: &mut State) -> Value {
         "hasKey": has_key,
         "keyStorage": if keychain_works(state) { "system" } else { "session" },
         "providers": providers,
+        "search": {
+            "provider": stored.search,
+            "url": stored.search_url,
+            "hasKey": has_search_key,
+        },
     })
 }
 
@@ -252,7 +329,7 @@ pub fn settings() -> Value {
 
 fn set_key(state: &mut State, key: Option<String>) {
     if keychain_works(state) {
-        keychain::write(key.as_deref());
+        keychain::write(KEYCHAIN_USER, key.as_deref());
     }
     state.key = Some(key);
 }
@@ -282,6 +359,20 @@ pub fn configure(patch: Value) -> Result<Value, String> {
         Some(Value::Null) => set_key(&mut state, None),
         Some(Value::String(key)) if !key.trim().is_empty() => {
             set_key(&mut state, Some(key.trim().to_string()))
+        }
+        _ => {}
+    }
+    let search = &patch["search"];
+    if let Some(id) = search["provider"].as_str() {
+        next.search = search_provider(id);
+    }
+    if let Some(url) = search["url"].as_str() {
+        next.search_url = url.trim().chars().take(500).collect();
+    }
+    match search.get("key") {
+        Some(Value::Null) => set_search_key(&mut state, searched_by(&next), None),
+        Some(Value::String(key)) if !key.trim().is_empty() => {
+            set_search_key(&mut state, searched_by(&next), Some(key.trim().to_string()))
         }
         _ => {}
     }
@@ -334,25 +425,141 @@ fn describe_error(error: &reqwest::Error, local: bool) -> String {
     reason
 }
 
-async fn http_error(response: reqwest::Response) -> String {
+// why a turn failed, with a code for the reasons the panel words in the chosen language
+#[derive(Debug)]
+struct Failure {
+    message: String,
+    code: Option<&'static str>,
+    status: Option<u16>,
+}
+
+impl From<String> for Failure {
+    fn from(message: String) -> Self {
+        Failure {
+            message,
+            code: None,
+            status: None,
+        }
+    }
+}
+
+impl From<&str> for Failure {
+    fn from(message: &str) -> Self {
+        message.to_string().into()
+    }
+}
+
+const CONTEXT_FULL: &str =
+    "Context window limit reached. The conversation no longer fits the model. Start a new chat, or give the model a longer context length in its settings.";
+
+// local_chat: a conversation was sent to a model on this computer
+async fn http_error(response: reqwest::Response, local_chat: bool) -> Failure {
     let status = response.status().as_u16();
-    let body: Value = response.json().await.unwrap_or(Value::Null);
-    let detail = match &body["error"] {
-        Value::String(text) => text.clone(),
-        error => error["message"]
-            .as_str()
-            .or(body["message"].as_str())
-            .unwrap_or_default()
-            .to_string(),
-    };
-    match status {
+    // read as text first, a gateway or a local server that crashed often answers in plain text or html
+    let body = response.text().await.unwrap_or_default();
+    error_of(status, &body, local_chat)
+}
+
+fn error_of(status: u16, body: &str, local_chat: bool) -> Failure {
+    let (detail, code) = detail_of(status, body);
+    let message = match status {
         401 => "The API key was not accepted.".into(),
         403 => "This API key is not allowed to use that model.".into(),
         404 => "That model was not found. Pick another one in Settings.".into(),
         429 => "Too many requests for now, try again in a moment.".into(),
+        _ if context_overflow(&detail, &code) => {
+            return Failure {
+                message: CONTEXT_FULL.into(),
+                code: Some("context"),
+                status: Some(status),
+            }
+        }
+        // a model on this computer that runs out of room for the conversation often dies without a word,
+        // and the server in front of it answers with a bare 500, 502 or 503
+        500 | 502 | 503 if local_chat && detail.is_empty() => {
+            return Failure {
+                message: format!("Context window limit most likely reached: the model returned an error ({status}) without saying why. Start a new chat, or give the model a longer context length in its settings."),
+                code: Some("contextLikely"),
+                status: Some(status),
+            }
+        }
         _ if detail.is_empty() => format!("The service returned an error ({status})."),
         _ => format!("The service returned an error ({status}): {detail}"),
+    };
+    Failure {
+        message,
+        code: None,
+        status: Some(status),
     }
+}
+
+// the reason a service gave, and its error code or type, from json in any of the usual shapes or plain text
+fn detail_of(status: u16, body: &str) -> (String, String) {
+    let text = body.trim();
+    if let Ok(json) = serde_json::from_str::<Value>(text) {
+        // gemini's openai endpoint wraps its error in a list
+        let json = json.get(0).unwrap_or(&json);
+        let error = &json["error"];
+        let detail = error
+            .as_str()
+            .or(error["message"].as_str())
+            .or(json["message"].as_str())
+            .or(json["detail"].as_str())
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let code = [&error["code"], &error["type"], &json["code"]]
+            .iter()
+            .find_map(|value| value.as_str())
+            .unwrap_or_default()
+            .to_string();
+        return (detail, code);
+    }
+    // an html error page or the bare name of the status says nothing more than the number
+    let reason = reqwest::StatusCode::from_u16(status)
+        .ok()
+        .and_then(|status| status.canonical_reason())
+        .unwrap_or_default()
+        .to_lowercase();
+    let words = text
+        .trim_start_matches(|letter: char| letter.is_ascii_digit() || letter.is_whitespace())
+        .to_lowercase();
+    if text.starts_with('<') || words.is_empty() || words == reason {
+        return (String::new(), String::new());
+    }
+    let detail = match text.char_indices().nth(300) {
+        Some((end, _)) => format!("{}…", &text[..end]),
+        None => text.to_string(),
+    };
+    (detail, String::new())
+}
+
+// how the services and local servers say a conversation no longer fits the model
+fn context_overflow(detail: &str, code: &str) -> bool {
+    let code = code.to_lowercase();
+    if code.contains("context_length")
+        || code.contains("context_size")
+        || code.contains("context_window")
+    {
+        return true;
+    }
+    let detail = detail.to_lowercase();
+    [
+        "context length",
+        "context_length",
+        "context size",
+        "context window",
+        "context limit",
+        "context overflow",
+        "maximum context",
+        "available context",
+        "n_ctx",
+        "prompt is too long",
+        "input length exceeds",
+        "input token count",
+    ]
+    .iter()
+    .any(|phrase| detail.contains(phrase))
 }
 
 fn anthropic(request: reqwest::RequestBuilder, key: &str) -> reqwest::RequestBuilder {
@@ -385,7 +592,7 @@ pub async fn models() -> Value {
                 }
             };
             if !response.status().is_success() {
-                return json!({ "ok": false, "models": [], "error": http_error(response).await });
+                return json!({ "ok": false, "models": [], "error": http_error(response, false).await.message });
             }
             let page: Value = response.json().await.unwrap_or(Value::Null);
             for item in page["data"].as_array().into_iter().flatten() {
@@ -410,8 +617,9 @@ pub async fn models() -> Value {
             return json!({ "ok": false, "models": [], "error": describe_error(&error, local) })
         }
     };
+    // listing the models sends no conversation, so a bare failure says nothing about the context window
     if !response.status().is_success() {
-        return json!({ "ok": false, "models": [], "error": http_error(response).await });
+        return json!({ "ok": false, "models": [], "error": http_error(response, false).await.message });
     }
     let body: Value = response.json().await.unwrap_or(Value::Null);
     let skip = [
@@ -433,6 +641,10 @@ pub async fn models() -> Value {
             Value::String(id) => id.trim_start_matches("models/").to_string(),
             other => other.to_string(),
         };
+        // opencode says of each model what it is for
+        if provider.id == "opencode" && item["type"].as_str().is_some_and(|kind| kind != "chat") {
+            continue;
+        }
         let lower = id.to_lowercase();
         if !id.is_empty() && !skip.iter().any(|word| lower.contains(word)) {
             models.push(id);
@@ -477,13 +689,48 @@ pub async fn turn(request: Value) -> Value {
         }
     };
     let result = tokio::select! {
-        result = work => result.unwrap_or_else(|error| json!({ "ok": false, "error": error })),
+        result = work => result.unwrap_or_else(|failure| {
+            json!({ "ok": false, "error": failure.message, "code": failure.code, "status": failure.status })
+        }),
         _ = stopped => json!({ "ok": false, "error": "Stopped." }),
     };
     if let Ok(mut running) = RUNNING.lock() {
         running.get_or_insert_with(HashMap::new).remove(&id);
     }
     result
+}
+
+// the web searched for the model, which asked for it with a tool
+pub async fn web_search(request: Value) -> Value {
+    let search = {
+        let mut state = STATE.lock().unwrap_or_else(|poison| poison.into_inner());
+        let stored = load(&mut state);
+        let provider = searched_by(&stored).to_string();
+        search::Search {
+            key: search_key(&mut state, &provider),
+            provider,
+            url: stored.search_url,
+        }
+    };
+    let id = request["id"].as_str().unwrap_or_default().to_string();
+    let (stop, stopped) = oneshot::channel();
+    if let Ok(mut running) = RUNNING.lock() {
+        running
+            .get_or_insert_with(HashMap::new)
+            .insert(id.clone(), stop);
+    }
+    let query = request["query"].as_str().unwrap_or_default();
+    let result = tokio::select! {
+        result = search::run(&search, query) => result,
+        _ = stopped => Err("Stopped.".to_string()),
+    };
+    if let Ok(mut running) = RUNNING.lock() {
+        running.get_or_insert_with(HashMap::new).remove(&id);
+    }
+    match result {
+        Ok(text) => json!({ "ok": true, "text": text }),
+        Err(error) => json!({ "ok": false, "error": error }),
+    }
 }
 
 // pictures sent with a message, each { mediaType, data } with the data in base64
@@ -570,7 +817,7 @@ fn claude_body(request: &Value, stored: &Stored, history: &[Value]) -> Value {
     body
 }
 
-async fn claude_turn(request: &Value, stored: &Stored, key: &str) -> Result<Value, String> {
+async fn claude_turn(request: &Value, stored: &Stored, key: &str) -> Result<Value, Failure> {
     let mut history = request["history"].as_array().cloned().unwrap_or_default();
     let add = &request["add"];
     let images = claude_images(add);
@@ -621,7 +868,7 @@ async fn claude_turn(request: &Value, stored: &Stored, key: &str) -> Result<Valu
         .await
         .map_err(|error| describe_error(&error, false))?;
         if !response.status().is_success() {
-            return Err(http_error(response).await);
+            return Err(http_error(response, false).await);
         }
         reply = response
             .json()
@@ -669,6 +916,13 @@ async fn claude_turn(request: &Value, stored: &Stored, key: &str) -> Result<Valu
         .collect();
     let model = reply["model"].as_str().unwrap_or(&stored.model).to_string();
     let reason = reply["stop_reason"].as_str().unwrap_or_default();
+    if reason == "model_context_window_exceeded" {
+        return Err(Failure {
+            message: CONTEXT_FULL.into(),
+            code: Some("context"),
+            status: None,
+        });
+    }
     if reason == "refusal" {
         let explanation = reply["stop_details"]["explanation"]
             .as_str()
@@ -716,7 +970,7 @@ async fn compatible_turn(
     request: &Value,
     stored: &Stored,
     key: Option<&str>,
-) -> Result<Value, String> {
+) -> Result<Value, Failure> {
     let mut history = request["history"].as_array().cloned().unwrap_or_default();
     let add = &request["add"];
     // pictures go in a user message as data urls, the way openai's api takes them
@@ -796,7 +1050,7 @@ async fn compatible_turn(
         .await
         .map_err(|error| describe_error(&error, local))?;
     if !response.status().is_success() {
-        return Err(http_error(response).await);
+        return Err(http_error(response, local).await);
     }
     let body: Value = response
         .json()
@@ -863,4 +1117,111 @@ async fn compatible_turn(
         "stop": stop,
         "model": body["model"].as_str().unwrap_or(&stored.model),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_conversation_too_long_for_the_model_is_named() {
+        let bodies = [
+            (
+                400,
+                r#"{"error":{"message":"This model's maximum context length is 8192 tokens.","type":"invalid_request_error","code":"context_length_exceeded"}}"#,
+            ),
+            (
+                400,
+                r#"{"error":{"code":400,"message":"the request exceeds the available context size, try increasing it","type":"exceed_context_size_error"}}"#,
+            ),
+            (
+                400,
+                r#"{"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long: 210000 tokens > 200000 maximum"}}"#,
+            ),
+            (
+                500,
+                r#"{"error":"input length exceeds the context length"}"#,
+            ),
+            (
+                400,
+                r#"{"detail":"Trying to keep the first 9000 tokens when context the overflows. However, the model is loaded with context length of only 4096 tokens."}"#,
+            ),
+            (
+                502,
+                "upstream: n_ctx is 4096 but the prompt has 5000 tokens",
+            ),
+            (
+                400,
+                r#"{"type":"error","error":{"type":"invalid_request_error","message":"input length and `max_tokens` exceed context limit: 197000 + 8192 > 200000, decrease input length or `max_tokens` and try again"}}"#,
+            ),
+            (
+                400,
+                r#"[{"error":{"code":400,"message":"The input token count (1200000) exceeds the maximum number of tokens allowed (1048576).","status":"INVALID_ARGUMENT"}}]"#,
+            ),
+        ];
+        for (status, body) in bodies {
+            let failure = error_of(status, body, true);
+            assert_eq!(failure.code, Some("context"), "{body}");
+            assert_eq!(failure.message, CONTEXT_FULL);
+            assert_eq!(failure.status, Some(status));
+        }
+    }
+
+    #[test]
+    fn a_bare_gateway_error_from_a_local_model_points_at_the_context_window() {
+        for body in [
+            "",
+            "Bad Gateway",
+            "502 Bad Gateway",
+            "<html><body><h1>502 Bad Gateway</h1></body></html>",
+        ] {
+            let failure = error_of(502, body, true);
+            assert_eq!(failure.code, Some("contextLikely"), "{body}");
+            assert!(failure.message.contains("(502)"));
+        }
+        // a service on the internet says nothing about the conversation when its gateway fails
+        let failure = error_of(502, "Bad Gateway", false);
+        assert_eq!(failure.code, None);
+        assert_eq!(failure.message, "The service returned an error (502).");
+    }
+
+    #[test]
+    fn other_errors_keep_their_own_reason() {
+        let failure = error_of(500, "model runner has unexpectedly stopped", true);
+        assert_eq!(failure.code, None);
+        assert_eq!(
+            failure.message,
+            "The service returned an error (500): model runner has unexpectedly stopped"
+        );
+        let failure = error_of(400, r#"{"detail":"unknown field: tools"}"#, false);
+        assert_eq!(
+            failure.message,
+            "The service returned an error (400): unknown field: tools"
+        );
+        assert_eq!(
+            error_of(
+                400,
+                r#"[{"error":{"code":400,"message":"Invalid value at 'tools'"}}]"#,
+                false
+            )
+            .message,
+            "The service returned an error (400): Invalid value at 'tools'"
+        );
+        assert_eq!(
+            error_of(401, r#"{"error":"context length"}"#, false).code,
+            None
+        );
+        assert_eq!(
+            error_of(429, "", false).message,
+            "Too many requests for now, try again in a moment."
+        );
+        assert_eq!(error_of(404, "", true).code, None);
+    }
+
+    #[test]
+    fn a_long_plain_text_reason_is_shortened() {
+        let failure = error_of(500, &"é".repeat(400), false);
+        assert!(failure.message.ends_with('…'));
+        assert_eq!(failure.message.matches('é').count(), 300);
+    }
 }

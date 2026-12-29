@@ -5,7 +5,10 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
-use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, Runtime, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
+use tauri::{
+    AppHandle, Emitter, Manager, PhysicalPosition, Runtime, WebviewUrl, WebviewWindow,
+    WebviewWindowBuilder,
+};
 use tauri_plugin_opener::OpenerExt;
 use tokio::sync::oneshot;
 
@@ -19,6 +22,8 @@ const ALLOWED_EVENTS: &[&str] = &[
     "window:rpc-reply",
     "window:meta-changed",
     "window:switch-vault",
+    "window:import",
+    "window:notifications",
     "window:presence",
 ];
 
@@ -27,20 +32,11 @@ static NEXT_BLOB_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_SNAPSHOT_ID: AtomicU64 = AtomicU64::new(1);
 static MAIN_HIDDEN: AtomicBool = AtomicBool::new(false);
 
+#[derive(Default)]
 struct WindowRegistry {
     secondary: HashSet<String>,
     closing: HashSet<String>,
     ready_to_close: HashSet<String>,
-}
-
-impl Default for WindowRegistry {
-    fn default() -> Self {
-        Self {
-            secondary: HashSet::new(),
-            closing: HashSet::new(),
-            ready_to_close: HashSet::new(),
-        }
-    }
 }
 
 fn registry() -> &'static Mutex<WindowRegistry> {
@@ -114,14 +110,18 @@ pub fn should_restore_main(main_hidden: bool, main_visible: bool, main_minimized
 }
 
 pub fn secondary_labels() -> Vec<String> {
-    let guard = registry().lock().unwrap_or_else(|poison| poison.into_inner());
+    let guard = registry()
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
     let mut labels: Vec<String> = guard.secondary.iter().cloned().collect();
     labels.sort();
     labels
 }
 
 pub fn has_secondary() -> bool {
-    let guard = registry().lock().unwrap_or_else(|poison| poison.into_inner());
+    let guard = registry()
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
     !guard.secondary.is_empty()
 }
 
@@ -134,7 +134,9 @@ pub fn set_main_hidden(hidden: bool) {
 }
 
 pub fn register_secondary(label: &str) -> usize {
-    let mut guard = registry().lock().unwrap_or_else(|poison| poison.into_inner());
+    let mut guard = registry()
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
     guard.secondary.insert(label.to_string());
     guard.closing.remove(label);
     guard.ready_to_close.remove(label);
@@ -142,34 +144,46 @@ pub fn register_secondary(label: &str) -> usize {
 }
 
 pub fn begin_close(label: &str) -> bool {
-    let mut guard = registry().lock().unwrap_or_else(|poison| poison.into_inner());
+    let mut guard = registry()
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
     guard.closing.insert(label.to_string())
 }
 
 pub fn is_closing(label: &str) -> bool {
-    let guard = registry().lock().unwrap_or_else(|poison| poison.into_inner());
+    let guard = registry()
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
     guard.closing.contains(label)
 }
 
 pub fn clear_closing(label: &str) {
-    let mut guard = registry().lock().unwrap_or_else(|poison| poison.into_inner());
+    let mut guard = registry()
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
     guard.closing.remove(label);
 }
 
 pub fn mark_close_ready(label: &str) {
-    let mut guard = registry().lock().unwrap_or_else(|poison| poison.into_inner());
+    let mut guard = registry()
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
     guard.closing.remove(label);
     guard.ready_to_close.insert(label.to_string());
 }
 
 pub fn is_close_ready(label: &str) -> bool {
-    let guard = registry().lock().unwrap_or_else(|poison| poison.into_inner());
+    let guard = registry()
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
     guard.ready_to_close.contains(label)
 }
 
 // returns (should_close_hidden_main, remaining_secondary_count)
 pub fn finish_destroyed(label: &str) -> (bool, usize) {
-    let mut guard = registry().lock().unwrap_or_else(|poison| poison.into_inner());
+    let mut guard = registry()
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
     guard.secondary.remove(label);
     guard.closing.remove(label);
     guard.ready_to_close.remove(label);
@@ -254,7 +268,9 @@ pub fn stash_blob(bytes: Vec<u8>) -> Result<String, String> {
 
 pub fn take_blob(id: &str) -> Result<Vec<u8>, String> {
     let mut store = blobs().lock().unwrap_or_else(|poison| poison.into_inner());
-    store.take(id).ok_or_else(|| "Transferred file not found.".into())
+    store
+        .take(id)
+        .ok_or_else(|| "Transferred file not found.".into())
 }
 
 pub fn clear_ephemeral() {
@@ -268,7 +284,12 @@ pub fn clear_ephemeral() {
         .clear();
 }
 
-pub fn window_script(info_script: &str, label: &str, role: &str, initial_hash: Option<&str>) -> String {
+pub fn window_script(
+    info_script: &str,
+    label: &str,
+    role: &str,
+    initial_hash: Option<&str>,
+) -> String {
     let meta = json!({
         "label": label,
         "role": role,
@@ -405,7 +426,7 @@ pub fn create_secondary_window<R: Runtime>(
             if !internal && crate::framed(url.as_str()) {
                 return true;
             }
-            if !internal && crate::is_web_url(url.as_str()) {
+            if !internal && crate::is_external_url(url.as_str()) {
                 let _ = handle.opener().open_url(url.as_str(), None::<&str>);
             }
             internal
@@ -441,7 +462,11 @@ pub fn create_secondary_window<R: Runtime>(
             if !begin_close(&event_label) {
                 return;
             }
-            let _ = app_for_event.emit_to(&event_label, "morrow:command", "app.prepareToClose".to_string());
+            let _ = app_for_event.emit_to(
+                &event_label,
+                "morrow:command",
+                "app.prepareToClose".to_string(),
+            );
             let later_app = app_for_event.clone();
             let later_label = event_label.clone();
             tauri::async_runtime::spawn(async move {
@@ -477,7 +502,9 @@ pub fn detach_tab_if_outside<R: Runtime>(
     info_script: &str,
 ) -> Result<Option<String>, String> {
     let cursor = app.cursor_position().map_err(|error| error.to_string())?;
-    let pos = invoking.outer_position().map_err(|error| error.to_string())?;
+    let pos = invoking
+        .outer_position()
+        .map_err(|error| error.to_string())?;
     let size = invoking.outer_size().map_err(|error| error.to_string())?;
     let scale = invoking.scale_factor().unwrap_or(1.0);
     let margin = 16.0 * scale;
@@ -492,7 +519,8 @@ pub fn detach_tab_if_outside<R: Runtime>(
     ) {
         return Ok(None);
     }
-    let label = create_secondary_window(app, invoking, hash, Some((cursor.x, cursor.y)), info_script)?;
+    let label =
+        create_secondary_window(app, invoking, hash, Some((cursor.x, cursor.y)), info_script)?;
     Ok(Some(label))
 }
 
@@ -506,7 +534,10 @@ mod tests {
         assert_eq!(sanitize_hash(Some("")), "#/");
         assert_eq!(sanitize_hash(Some("https://evil.com")), "#/");
         assert_eq!(sanitize_hash(Some("#/page/abc\n")), "#/");
-        assert_eq!(sanitize_hash(Some("#/page/abc?anchor=top")), "#/page/abc?anchor=top");
+        assert_eq!(
+            sanitize_hash(Some("#/page/abc?anchor=top")),
+            "#/page/abc?anchor=top"
+        );
         assert_eq!(sanitize_hash(Some("#/journal")), "#/journal");
     }
 
@@ -522,7 +553,10 @@ mod tests {
     #[test]
     fn clamps_spawn_position_into_monitor() {
         assert_eq!(clamp_to_bounds(-50, -30, 800, 0, 0, 1920, 1080), (0, 0));
-        assert_eq!(clamp_to_bounds(1800, 1070, 800, 0, 0, 1920, 1080), (1120, 1020));
+        assert_eq!(
+            clamp_to_bounds(1800, 1070, 800, 0, 0, 1920, 1080),
+            (1120, 1020)
+        );
     }
 
     #[test]
@@ -535,7 +569,10 @@ mod tests {
             store.insert(format!("k{i}"), vec![i as u8]);
         }
         assert_eq!(store.take("k0"), None);
-        assert_eq!(store.take(&format!("k{MAX_BLOBS}")), Some(vec![MAX_BLOBS as u8]));
+        assert_eq!(
+            store.take(&format!("k{MAX_BLOBS}")),
+            Some(vec![MAX_BLOBS as u8])
+        );
     }
 
     #[test]

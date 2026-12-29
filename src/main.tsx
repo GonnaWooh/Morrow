@@ -14,14 +14,18 @@ import { StrictMode, useEffect, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { sampleCommands } from './core/sample';
 import { emptyOldTrash } from './app/operations';
+import { importMarkdown } from './app/importFiles';
 import { startRecurring } from './app/recurring';
 import { startReminders } from './app/reminders';
+import { startNotifications } from './app/notifications';
+import { startDateReminders } from './app/propertyReminders';
 import { startFormulaAlerts } from './app/formulaAlerts';
+import { startCalendarReminders } from './app/calendarReminders';
 import { WorkspaceSession } from './storage/session';
 import { RemoteWorkspaceSession } from './storage/remoteSession';
 import { startWindowHost } from './storage/windowHost';
 import { VaultRepository } from './storage/vaultRepository';
-import { App } from './app/App';
+import { App, FileWindow } from './app/App';
 import { Logo } from './app/components/primitives';
 import { VaultChooser } from './app/components/VaultChooser';
 import { QuickCaptureWindow } from './app/components/QuickCaptureWindow';
@@ -29,11 +33,13 @@ import { commitEditors } from './app/editor/commits';
 import { COPY_LEGACY_KEY, copyLegacyInto, legacyPageCount } from './app/legacy';
 import { desktop, isSecondaryWindow } from './app/platform/desktop';
 import { newId } from './app/platform/files';
+import { openedPage, setSingleFile, takeOpened } from './app/platform/openedFile';
+import { routeHash } from './app/router';
 import { desktopVaultBridge } from './app/platform/vault';
-import { resolvedTheme, getPreferences } from './app/platform/preferences';
+import { resolvedTheme, getPreferences, openPreferences } from './app/platform/preferences';
 import { t } from './app/i18n';
 import { toast } from './app/ui';
-import { runHostPostEffects, setSession } from './app/workspace';
+import { beforeHostCommands, runHostPostEffects, setSession } from './app/workspace';
 import { startPlugins } from './app/plugins';
 import { loadCustomCss } from './app/customCss';
 import { reloadTagColors } from './app/tagColors';
@@ -46,6 +52,7 @@ type BootState =
   | { kind: 'desktopOnly' }
   | { kind: 'error'; message: string }
   | { kind: 'choose'; legacy: number }
+  | { kind: 'file'; id: string }
   | { kind: 'ready' };
 
 // the theme is applied before react renders so there is no flash
@@ -77,10 +84,20 @@ async function openWorkspace(): Promise<BootState> {
         toast(t('toasts.equivalentPaths', { path: equivalentPath }), { tone: 'error', durationMs: 12_000 });
     });
     setSession(session);
+    startNotifications();
     return { kind: 'ready' };
   }
+  const given = await takeOpened();
+  if (given) await desktop.vault.select(given.vault);
   const vault = await desktop.vault.open();
   if (!vault.ok || !vault.root) return { kind: 'choose', legacy: await legacyPageCount().catch(() => 0) };
+  setSingleFile(vault.file ?? null);
+  // each vault has settings and tabs of its own on this computer. a file opened by itself looks the way the
+  // vault open last does
+  if (!vault.file) {
+    const known = await desktop.vault.state().catch(() => null);
+    openPreferences(vault.root, known?.recent.map((item) => item.path) ?? []);
+  }
   const repository = new VaultRepository(desktopVaultBridge(desktop.vault, vault.root), newId);
   const opened = await WorkspaceSession.open(repository);
   if (!opened.ok) return { kind: 'error', message: opened.error };
@@ -90,6 +107,13 @@ async function openWorkspace(): Promise<BootState> {
     if (equivalentPath)
       toast(t('toasts.equivalentPaths', { path: equivalentPath }), { tone: 'error', durationMs: 12_000 });
   });
+  if (vault.file) {
+    await session.markInitialized();
+    setSession(session);
+    const id = Object.keys(session.getState().pages)[0];
+    if (!id) return { kind: 'error', message: `${vault.file} could not be read.` };
+    return { kind: 'file', id };
+  }
   const copyLegacy = sessionStorage.getItem(COPY_LEGACY_KEY) === '1';
   sessionStorage.removeItem(COPY_LEGACY_KEY);
   if (copyLegacy) {
@@ -112,6 +136,7 @@ async function openWorkspace(): Promise<BootState> {
     startWindowHost(session, desktop.windows, {
       commitEditors,
       idleWhenEmpty: true,
+      beforeCommands: beforeHostCommands,
       onCommandApplied: runHostPostEffects,
       onMetaChanged: (kind) => {
         if (kind === 'customCss') void loadCustomCss();
@@ -119,13 +144,19 @@ async function openWorkspace(): Promise<BootState> {
         else if (kind === 'sidebarSections') void reloadSidebarSections();
         else if (kind === 'favoriteOrder') void reloadFavoriteOrder();
       },
+      onImport: (parentId) => void importMarkdown(parentId),
       onSwitchVault: (dir, options) => void switchVault(dir, options),
     });
   }
+  const page = openedPage(session.getState(), (id) => session.pathOf(id));
+  if (page) history.replaceState(null, '', routeHash({ name: 'page', id: page, find: null }));
   startRecurring();
   emptyOldTrash();
+  startNotifications();
   startReminders();
+  startDateReminders();
   startFormulaAlerts();
+  startCalendarReminders();
   void startPlugins();
   setInterval(() => emptyOldTrash(), 6 * 60 * 60 * 1000);
   if (session.problems.length > 0) {
@@ -162,6 +193,7 @@ function Boot() {
   }, []);
 
   if (state.kind === 'ready') return <App />;
+  if (state.kind === 'file') return <FileWindow id={state.id} />;
   if (state.kind === 'choose') return <VaultChooser legacy={state.legacy} />;
   return (
     <div className="boot">

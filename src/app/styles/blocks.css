@@ -1,12 +1,13 @@
 /* columns */
 
 .prose .columns {
-  display: grid;
-  grid-template-columns: repeat(var(--columns, 2), minmax(0, 1fr));
+  display: flex;
   gap: 28px;
   margin: 8px 0;
 }
 .prose .column {
+  /* a column's share of the row, the preview while its edge is dragged and then the share it was given */
+  flex: var(--column-preview, var(--column-width, 1)) 1 0;
   min-width: 0;
   position: relative;
 }
@@ -25,7 +26,10 @@
 
 @media (max-width: 720px) {
   .prose .columns {
-    grid-template-columns: 1fr;
+    flex-direction: column;
+  }
+  .prose .column {
+    flex: none;
   }
 }
 
@@ -348,9 +352,63 @@
   flex: 1;
   height: auto;
 }
-/* a note being written on a page shows where text goes */
-.media-pdf.is-noting .pdf-scroll {
+/* text being written on a page shows where it goes */
+.media-pdf.is-writing .pdf-scroll {
   cursor: text;
+}
+/* sticky notes stand over the page. pdf.js's own icons for the ones in a file are pictures of its viewer app, which
+   morrow shows instead of */
+.media-pdf .annotationLayer .textAnnotation,
+.media-pdf .annotationLayer .textAnnotation + .annotationCommentButton {
+  display: none;
+}
+.pdf-stickies {
+  position: absolute;
+  inset: 0;
+  z-index: 6;
+  pointer-events: none;
+}
+.pdf-stickies.is-placing {
+  pointer-events: auto;
+  cursor: copy;
+}
+.pdf-sticky {
+  position: absolute;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: 5px;
+  background: none;
+  pointer-events: auto;
+  cursor: pointer;
+  touch-action: none;
+}
+.pdf-sticky svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+  fill: none;
+  stroke: rgb(0 0 0 / 62%);
+  stroke-width: 1.6;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  filter: drop-shadow(0 1px 1.5px rgb(0 0 0 / 28%));
+}
+.pdf-sticky .paper {
+  fill: var(--paper);
+}
+.pdf-sticky:hover,
+.pdf-sticky.is-open {
+  transform: scale(1.12);
+}
+.pdf-sticky:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+/* the picture for the note of a highlight, which pdf.js leaves to its own viewer app to name */
+.media-pdf {
+  --comment-edit-button-icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M4 3h16a1 1 0 0 1 1 1v11l-6 6H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1z'/%3E%3Cpath d='M21 15h-5a1 1 0 0 0-1 1v5'/%3E%3Cpath d='M7.5 8.5h9M7.5 12.5h5'/%3E%3C/svg%3E");
 }
 /* writing a note on what is highlighted, and a note shown beside its button */
 .pdf-note-dialog,
@@ -377,6 +435,13 @@
   outline: none;
   border-color: var(--accent);
 }
+.pdf-note-replies p {
+  margin: 8px 0 0;
+  padding-left: 8px;
+  border-left: 2px solid var(--border);
+  color: var(--text-muted);
+  white-space: pre-wrap;
+}
 .pdf-note-actions {
   display: flex;
   justify-content: flex-end;
@@ -388,14 +453,47 @@
   pointer-events: none;
 }
 .pdf-note-dialog[hidden],
-.pdf-note-popup[hidden] {
+.pdf-note-popup[hidden],
+.pdf-note-actions [hidden] {
   display: none;
 }
-/* a post on x has its own card and frame, without the box around other players */
+/* a video and a post on x sit in a frame of their own, which has the width it was dragged to, rather than in the box
+   other players fill the page with */
+.media-block.media-youtube,
 .media-block.media-post {
   border: 0;
   border-radius: 0;
   background: none;
+}
+.prose .image-frame.media-frame {
+  width: 100%;
+}
+.prose .media-post .image-frame.media-frame {
+  max-width: min(100%, 550px);
+}
+.media-youtube .media-content {
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+.media-youtube iframe {
+  height: auto;
+  aspect-ratio: 16 / 9;
+}
+/* a video kept elsewhere on the computer, at its own size or the width it was dragged to */
+.prose .image-frame video {
+  display: block;
+  max-width: 100%;
+  max-height: 80vh;
+  border-radius: var(--radius);
+}
+.prose .image-frame[style*='width'] video {
+  width: 100%;
+  max-height: none;
+}
+.image-block.is-resizing iframe,
+.image-block.is-resizing video {
+  pointer-events: none;
 }
 .media-block .file-block.is-compact {
   border: 0;
@@ -506,6 +604,9 @@
     --selection: transparent;
     color-scheme: light !important;
   }
+  .prose .commented {
+    box-shadow: none !important;
+  }
   .prose .ProseMirror-selectednode,
   .prose .is-selected {
     outline: none !important;
@@ -529,6 +630,8 @@
   .pane,
   .view,
   .page-scroll,
+  .peek-backdrop,
+  .peek,
   .page,
   .editor-host,
   .editor-surface,
@@ -554,7 +657,8 @@
   .code-language,
   .backlinks,
   .page-outline,
-  .find-bar {
+  .find-bar,
+  .comment-layer {
     display: none !important;
   }
   .page {
@@ -586,7 +690,6 @@
   height: 46px;
   border-bottom: 1px solid var(--border);
   background: var(--bg-sidebar);
-  -webkit-app-region: drag;
 }
 /* reaches over the bar's bottom border, so the active tab can cover it */
 .tab-strip {
@@ -599,9 +702,6 @@
   overflow-x: auto;
   overflow-y: hidden;
   scrollbar-width: none;
-}
-.tab-strip > * {
-  -webkit-app-region: no-drag;
 }
 .tab {
   display: flex;
@@ -674,7 +774,6 @@
 /* sits on the same line as the middle of the tabs, outside the strip so it stays in view */
 .tab-new {
   flex: none;
-  -webkit-app-region: no-drag;
   align-self: flex-end;
   margin: 0 0 2px 2px;
 }
@@ -695,8 +794,19 @@
 /* a pdf of a split tab shows only the side with the page */
 html[data-print-pane='main'] .pane[data-pane='side'],
 html[data-print-pane='side'] .pane[data-pane='main'],
+html[data-print-pane='peek'] .main,
+html.is-printing:not([data-print-pane='peek']) .peek-backdrop,
 html.is-printing .split-resizer {
   display: none !important;
+}
+html.is-printing .peek-backdrop {
+  position: static;
+  padding: 0;
+}
+html.is-printing .peek {
+  max-width: none;
+  border: 0;
+  box-shadow: none;
 }
 /* the pointer lets go of whatever it was hovering, so no hover highlight is printed */
 html.is-printing body {
@@ -872,6 +982,24 @@ html.is-printing body {
   color: var(--text-faint);
   cursor: default;
 }
+/* properties of a linked row shown after its name, set in the relation's settings */
+.relation-chip-prop {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding-left: 5px;
+  border-left: 1px solid var(--border-strong);
+  color: var(--text-muted);
+  font-size: var(--text-xs);
+  text-decoration: none;
+}
+.relation-chip-prop .chip {
+  line-height: 1.3;
+}
+.relation-show-list {
+  max-height: 180px;
+  margin-top: 0;
+}
 .relation-list {
   list-style: none;
   margin: 6px 0 0;
@@ -975,6 +1103,11 @@ html.is-printing body {
 .prose .inline-database .db-table td:last-child {
   border-right: 0;
 }
+/* the colours the view's rules give rows and cells still show, see .db-table tr.has-tint */
+.prose .inline-database .db-table tr.has-tint > td,
+.prose .inline-database .db-table tr > td.has-tint {
+  background-image: linear-gradient(var(--db-tint), var(--db-tint));
+}
 .prose .inline-database .db-table th {
   padding: 0 8px;
   font-weight: 500;
@@ -999,7 +1132,6 @@ html.is-printing body {
   display: block;
   width: 100%;
   aspect-ratio: 16 / 9;
-  border-radius: 8px;
   overflow: hidden;
   background: var(--bg-subtle, #000);
 }
@@ -1030,11 +1162,11 @@ html.is-printing body {
   flex-direction: column;
   align-items: flex-start;
   gap: 6px;
-  max-width: 550px;
   padding: 14px 16px;
   border: 1px solid var(--border);
   border-radius: 12px;
   color: inherit;
+  text-align: left;
   text-decoration: none;
 }
 .post-card:hover {
@@ -1051,7 +1183,6 @@ html.is-printing body {
 .post-frame {
   display: block;
   width: 100%;
-  max-width: 550px;
   height: 500px;
   border: 0;
 }
@@ -1079,6 +1210,45 @@ html.is-printing body {
   gap: 6px;
   padding: 4px 0;
   font-weight: 500;
+}
+.db-group-toggle {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-weight: inherit;
+  text-align: left;
+}
+
+/* what the head of a group works out over its rows, a count unless the view picks another. with none picked
+   it says Calculate only on hover, as a table's foot does */
+.db-group-calc {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
+  padding: 1px 6px;
+  border-radius: var(--radius-sm);
+  color: var(--text-faint);
+  font-size: var(--text-sm);
+  font-weight: 400;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+button.db-group-calc:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+.db-group-calc-pick {
+  color: var(--text-muted);
+  opacity: 0;
+}
+.db-group-head:hover .db-group-calc-pick,
+.db-column-head:hover .db-group-calc-pick,
+.db-group-calc:focus-visible .db-group-calc-pick {
+  opacity: 1;
+}
+.db-column-head .db-group-calc {
+  margin-left: auto;
 }
 .db-group-chevron {
   color: var(--text-faint);
@@ -1254,16 +1424,123 @@ html.is-printing body {
   min-width: 0;
 }
 
+/* a chart view: bars, a line or a donut drawn at the width of the view, marks in the text shade of their colour */
+.db-chart {
+  margin: 8px 0;
+  min-width: 0;
+}
+.db-chart-caption {
+  margin: 0 0 6px;
+}
+.db-chart-svg {
+  display: block;
+  overflow: visible;
+}
+.db-chart-grid {
+  stroke: var(--border);
+  stroke-width: 1;
+}
+.db-chart-grid.is-zero {
+  stroke: var(--border-strong);
+}
+.db-chart-tick {
+  fill: var(--text-muted);
+  font: 11px var(--font-ui);
+}
+.db-chart-svg rect:hover,
+.db-chart-svg circle:hover {
+  filter: brightness(1.15);
+}
+.db-chart-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 14px;
+  list-style: none;
+  margin: 8px 0 0;
+  padding: 0;
+  font-size: var(--text-sm);
+}
+.db-chart-legend.is-column {
+  flex-direction: column;
+  margin: 0;
+}
+.db-chart-legend li {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.db-chart-legend-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.db-chart-value {
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+.db-chart-dot {
+  flex: none;
+  width: 9px;
+  height: 9px;
+  border-radius: 999px;
+}
+.db-chart-donut {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 24px;
+}
+.db-chart-donut svg {
+  flex: none;
+  width: 220px;
+  height: 220px;
+}
+.db-chart-donut-total {
+  fill: var(--text);
+  font: 650 11px var(--font-ui);
+}
+.db-chart-settings {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.db-chart-settings .segmented {
+  align-self: flex-start;
+}
+/* the palettes that are not one colour show a few of the colours they give */
+.menu-swatch.db-chart-palette-auto {
+  background: conic-gradient(var(--c-gray-text) 0 33%, var(--c-blue-text) 0 66%, var(--c-green-text) 0);
+}
+.menu-swatch.db-chart-palette-colorful {
+  background: conic-gradient(
+    var(--c-blue-text) 0 25%,
+    var(--c-orange-text) 0 50%,
+    var(--c-green-text) 0 75%,
+    var(--c-purple-text) 0
+  );
+}
+.menu-swatch.db-chart-palette-colorless {
+  background: var(--c-gray-text);
+}
+
 /* a website shown in the page, loaded only when asked */
+.web-embed-block {
+  margin: 8px 0;
+}
 .web-embed {
   position: relative;
-  margin: 8px 0;
+  max-width: 100%;
+  margin: 0 auto;
   border: 1px solid var(--border);
   border-radius: var(--radius);
   overflow: hidden;
   background: var(--surface);
 }
-.web-embed.ProseMirror-selectednode {
+.web-embed-block.ProseMirror-selectednode {
+  outline: none;
+}
+.web-embed-block.ProseMirror-selectednode > .web-embed {
   outline: 2px solid var(--accent);
 }
 .web-embed-bar {
@@ -1304,8 +1581,26 @@ html.is-printing body {
   height: 8px;
   cursor: ns-resize;
 }
+/* a website without its bar and border, only what it draws itself */
+.web-embed.is-clean {
+  border: 0;
+  border-radius: 0;
+  background: none;
+}
+.web-embed.is-clean > .web-embed-bar {
+  display: none;
+}
+.web-embed.is-clean > .web-embed-body,
+.web-embed.is-clean iframe {
+  background: none;
+}
+.web-embed-block.is-resizing iframe {
+  pointer-events: none;
+}
 
 /* a link as a card with its page's title and description. it is a link, without a link's underline */
+.prose a.post-card,
+.prose a.post-card *,
 .prose a.bookmark-card,
 .prose a.bookmark-card *,
 .prose a.link-mention {
@@ -1423,6 +1718,11 @@ html.is-printing body {
   height: 14px;
   border-radius: 3px;
   object-fit: contain;
+}
+/* an icon that is all black can't be seen on a dark page, nor an all white one on a light page */
+:root[data-theme='dark'] .site-icon[data-tone='dark'] img,
+:root:not([data-theme='dark']) .site-icon[data-tone='light'] img {
+  filter: invert(1);
 }
 /* a website that won't be shown in another page: what it is and a button to open it in the browser */
 .web-embed-refused {

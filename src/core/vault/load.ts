@@ -4,17 +4,17 @@ import { isEncryptedText } from '../crypto';
 import { validateDoc, isRecord } from '../doc';
 import { markdownToDoc } from '../markdown/parse';
 import type { ParseOptions } from '../markdown/parse';
-import { MAX_ICON_LENGTH, newPageMeta } from '../model';
+import { isSourceOf, MAX_ICON_LENGTH, newPageMeta } from '../model';
 import type { DocNode, PageId, PageMeta, WorkspaceState } from '../model';
 import { foldText } from '../search';
-import { compareSiblings } from '../tree';
+import { compareSiblings, foldersOf } from '../tree';
+import { desiredName } from './layout';
 import type { Layout, Placement } from './layout';
 import { validWikiFileId, wikiFileHref } from './wikiFile';
 import { readPageText, takeProperties } from './pageFile';
 import type { PageSource } from './pageFile';
 import { impliedTitle } from './pageFile';
 import {
-  pathKey,
   isAttachmentFolder,
   basename,
   dirname,
@@ -23,6 +23,7 @@ import {
   isImagePath,
   isInTrash,
   isPageFile,
+  pathKey,
   resolveRelative,
   stripExtension,
   TRASH_DIR,
@@ -140,7 +141,7 @@ export function loadVault(scan: VaultScan, newId: () => string, now = Date.now()
     diskPaths.set(key, path);
   };
   for (const { path } of scan.folders) check(path);
-  const folders = new Map(diskPaths);
+  const diskFolders = new Map(diskPaths);
   for (const { path } of scan.files) check(path);
   for (const path of scan.others) check(path);
   const registry = readRegistry(scan.registry);
@@ -155,7 +156,7 @@ export function loadVault(scan: VaultScan, newId: () => string, now = Date.now()
   for (const file of scan.files) {
     if (!isPageFile(file.path) || isHiddenPath(file.path) || file.path === TRASH_DIR) continue;
     const base = stripExtension(file.path);
-    const folder = folders.get(base.normalize()) ?? base;
+    const folder = diskFolders.get(base.normalize()) ?? base;
     if (folder === TRASH_DIR) continue;
     candidates.push({ key: file.path, folder, file, mtime: file.mtime, birthtime: file.birthtime });
     for (let dir = dirname(folder); dir && dir !== TRASH_DIR; dir = dirname(dir))
@@ -305,14 +306,23 @@ export function loadVault(scan: VaultScan, newId: () => string, now = Date.now()
     }
   }
 
+  for (const page of pages.values()) layout.get(page.id)!.wanted = desiredName(page);
+  for (const id of folderOnly) {
+    const page = pages.get(id)!;
+    if (page.parentId === null || pages.get(page.parentId)?.kind !== 'database') page.kind = 'folder';
+  }
+
   // database rows read their property values from frontmatter keys named after each property
   for (const page of pages.values()) {
     const parent = page.parentId ? pages.get(page.parentId) : undefined;
-    if (parent?.kind === 'database' && parent.database)
+    if (parent?.kind === 'database' && parent.database && !isSourceOf(parent.database, page.id))
       takeProperties(parent.database, page.extra, page.properties, newId);
   }
 
-  // siblings keep the order the registry remembers, the rest follow by name, newest first in the journal
+  // folders come before loose pages, siblings keep the order the registry remembers inside each group,
+  // the rest follow by name, newest first in the journal
+  const allPages = Object.fromEntries(pages);
+  const folders = foldersOf(allPages);
   const byParent = new Map<PageId | null, PageMeta[]>();
   for (const page of pages.values()) {
     const key = page.parentId && pages.has(page.parentId) ? page.parentId : null;
@@ -322,6 +332,7 @@ export function loadVault(scan: VaultScan, newId: () => string, now = Date.now()
     const journal = parentId !== null && pages.get(parentId)?.kind === 'journal';
     siblings.sort(
       (a, b) =>
+        Number(!folders.has(a.id)) - Number(!folders.has(b.id)) ||
         a.order - b.order ||
         (journal ? (b.dailyDate ?? '').localeCompare(a.dailyDate ?? '') : 0) ||
         a.title.localeCompare(b.title, undefined, { numeric: true, sensitivity: 'base' }),
@@ -329,7 +340,7 @@ export function loadVault(scan: VaultScan, newId: () => string, now = Date.now()
     siblings.forEach((page, index) => (page.order = index));
   }
 
-  const state: WorkspaceState = { pages: Object.fromEntries(pages), docs: {} };
+  const state: WorkspaceState = { pages: allPages, docs: {} };
   const otherIndex = new Map<string, string>();
   const otherNames = new Map<string, string[]>();
   for (const path of scan.others) {

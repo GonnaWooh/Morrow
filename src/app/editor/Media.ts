@@ -5,14 +5,17 @@ import { Plugin, PluginKey } from '@tiptap/pm/state';
 import type { EditorView } from '@tiptap/pm/view';
 import type { FileMeta } from '../../core/model';
 import { mimeType } from '../../core/importer';
+import { pageIdFromHref } from '../../core/links';
 import { downloadFile, fileUrl, formatBytes, storeFiles } from '../platform/attachments';
 import { desktop, nativeFileUrl, openExternal } from '../platform/desktop';
 import { activeRoute } from '../router';
-import { selectedBlocks } from './BlockSelect';
+import { BlocksSelection } from './BlocksSelection';
 import { getSession } from '../workspace';
 import { t } from '../i18n';
 import type { PdfViewHandle } from './PdfView';
+import { mediaInList } from './listMedia';
 import { getPreferences } from '../platform/preferences';
+import { toast } from '../ui';
 
 export const Image = Node.create({
   name: 'image',
@@ -45,6 +48,12 @@ export const Image = Node.create({
         },
         renderHTML: (attributes) => (attributes.align ? { 'data-align': attributes.align } : {}),
       },
+      // the page or website a click on it opens
+      link: {
+        default: null,
+        parseHTML: (element) => element.getAttribute('data-link') ?? linkAround(element),
+        renderHTML: (attributes) => (attributes.link ? { 'data-link': attributes.link } : {}),
+      },
       // the width the picture was dragged to, null to fit the page
       width: {
         default: null,
@@ -64,7 +73,9 @@ export const Image = Node.create({
         getAttrs: (element) => {
           const src = pastedImageSrc(element);
           const caption = element.closest('figure')?.querySelector('figcaption')?.textContent?.trim() ?? '';
-          return src ? { src, alt: element.getAttribute('alt') ?? '', caption } : false;
+          return src
+            ? { src, alt: element.getAttribute('alt') ?? '', caption, link: linkAround(element) }
+            : false;
         },
       },
     ];
@@ -103,68 +114,87 @@ export const Image = Node.create({
       frame.className = 'image-frame';
       frame.appendChild(img);
       dom.appendChild(frame);
-      const width = typeof node.attrs.width === 'number' ? node.attrs.width : null;
-      if (width) img.style.width = `${width}px`;
-      const align = node.attrs.align === 'left' || node.attrs.align === 'right' ? node.attrs.align : null;
-      if (align) dom.classList.add(`is-align-${align}`);
-      // the picture's sides drag to make it smaller or larger. a centred one grows both ways, one set to a
-      // side grows from that side
-      if (editor.isEditable)
-        for (const side of ['left', 'right'] as const) {
-          const handle = document.createElement('span');
-          handle.className = `image-resize is-${side}`;
-          handle.addEventListener('pointerdown', (event) => {
-            event.preventDefault();
-            event.stopPropagation();
-            const startX = event.clientX;
-            const start = img.getBoundingClientRect().width;
-            const most = dom.getBoundingClientRect().width;
-            let next = start;
-            const onMove = (move: PointerEvent) => {
-              const delta = (move.clientX - startX) * (side === 'right' ? 1 : -1) * (align ? 1 : 2);
-              next = Math.round(Math.min(most, Math.max(60, start + delta)));
-              img.style.width = `${next}px`;
-            };
-            const onUp = () => {
-              window.removeEventListener('pointermove', onMove);
-              window.removeEventListener('pointerup', onUp);
-              const pos = getPos();
-              if (typeof pos !== 'number' || next === start) return;
-              // as wide as the page is the same as no width at all
-              const value = next >= most - 2 ? null : next;
-              editor.view.dispatch(
-                editor.state.tr.setNodeMarkup(pos, undefined, { ...node.attrs, width: value }),
-              );
-            };
-            window.addEventListener('pointermove', onMove);
-            window.addEventListener('pointerup', onUp);
-          });
-          frame.appendChild(handle);
-        }
       const src = typeof node.attrs.src === 'string' ? node.attrs.src : null;
       const video = src && !node.attrs.fileId ? youtubeId(src) : null;
-      if (video) return { dom: youtubeEmbed(dom, video), stopEvent: () => true, ignoreMutation: () => true };
       const post = src && !node.attrs.fileId ? postId(src) : null;
-      if (post) return { dom: postEmbed(dom, src!, post), stopEvent: () => true, ignoreMutation: () => true };
+      if (video || post) {
+        const content = document.createElement('div');
+        content.className = 'media-content';
+        frame.classList.add('media-frame');
+        frame.replaceChildren(content);
+        dom.className = `image-block media-block media-${video ? 'youtube' : 'post'}`;
+        if (video) youtubeEmbed(content, video);
+        else postEmbed(content, src!, post!);
+        const place = sizeAndPlace(
+          { dom, frame, sized: frame, least: 240, ...(post ? { most: POST_WIDTH } : {}) },
+          node,
+          getPos,
+          editor,
+        );
+        const words = captionUnder(dom, node, getPos, editor);
+        return {
+          dom,
+          // moved, made wider or given a caption, it stays as it is rather than being loaded again
+          update: (updated) => {
+            if (updated.type !== node.type || updated.attrs.src !== src || updated.attrs.fileId) return false;
+            place(updated);
+            words.show(updated);
+            return true;
+          },
+          stopEvent: () => true,
+          ignoreMutation: () => true,
+          destroy: words.destroy,
+        };
+      }
       const local = src && !node.attrs.fileId ? localMediaUrl(src) : null;
+      const kind = local ? mediaKind(src!) : null;
+      const place =
+        kind === 'audio'
+          ? null
+          : sizeAndPlace(
+              { dom, frame, sized: kind === 'video' ? frame : img, least: 60 },
+              node,
+              getPos,
+              editor,
+            );
+      // set to a side, given a caption or linked to, it stays as it is rather than being loaded again
+      const updates = (show: (node: ProseNode) => void) => (updated: ProseNode) => {
+        const { attrs } = updated;
+        if (updated.type !== node.type || attrs.src !== node.attrs.src || attrs.fileId !== node.attrs.fileId)
+          return false;
+        place?.(updated);
+        show(updated);
+        return true;
+      };
+      const picture = () => {
+        const notes = pictureNotes(dom, frame, img, node, getPos, editor);
+        return { dom, ...notes.view, update: updates(notes.show) };
+      };
       if (local) {
         dom.classList.remove('is-loading');
-        const kind = mediaKind(src!);
         if (kind === 'audio' || kind === 'video') {
           const player = document.createElement(kind);
           player.controls = true;
           player.preload = 'metadata';
           player.src = local;
           player.addEventListener('error', () => dom.classList.add('is-missing'));
-          frame.replaceWith(player);
-          return { dom, stopEvent: (event) => event.target === player, ignoreMutation: () => true };
+          if (kind === 'video') img.replaceWith(player);
+          else frame.replaceWith(player);
+          const words = captionUnder(dom, node, getPos, editor);
+          return {
+            dom,
+            update: updates(words.show),
+            stopEvent: (event) => event.target === player || words.owns(event.target),
+            ignoreMutation: () => true,
+            destroy: words.destroy,
+          };
         }
         img.src = local;
         img.addEventListener('error', () => {
           dom.classList.add('is-missing');
           dom.textContent = t('editor.imageNotFound', { src: src! });
         });
-        return { dom, ...pictureNotes(dom, frame, node, getPos, editor) };
+        return picture();
       }
       if (!node.attrs.fileId && src) {
         // pictures from the web are only fetched when asked, opening a page never contacts anyone
@@ -190,7 +220,7 @@ export const Image = Node.create({
           box.append(load);
         }
         dom.prepend(box);
-        return { dom, ...pictureNotes(dom, frame, node, getPos, editor) };
+        return picture();
       }
       img.addEventListener('error', () => {
         dom.classList.add('is-missing');
@@ -204,27 +234,107 @@ export const Image = Node.create({
           dom.textContent = t('editor.imageMissing');
         }
       });
-      return { dom, ...pictureNotes(dom, frame, node, getPos, editor) };
+      return picture();
     };
   },
 });
 
-// the caption under a picture and its alt text, which describes it to someone who can't see it. the caption
-// shows when it has words or is asked for from the block's menu, the alt text is behind a small ALT badge
-function pictureNotes(
-  dom: HTMLElement,
-  frame: HTMLElement,
+// the website a pasted picture was linked to. one that only opens itself larger has no link worth keeping
+function linkAround(element: Element): string | null {
+  const href = element.closest('a')?.getAttribute('href') ?? '';
+  return /^https?:/i.test(href) && !/\.(png|jpe?g|gif|webp|svg|avif)([?#]|$)/i.test(href) ? href : null;
+}
+
+// a picture gets its file's name for alt text when it is put in, which says nothing about what it shows
+export function writtenAlt({ attrs }: ProseNode): string {
+  const alt = String(attrs.alt ?? '').trim();
+  const name = String(attrs.fileId ?? '')
+    .split('/')
+    .pop()!;
+  const stem = name.replace(/\.[^.]+$/, '');
+  return [name, stem, stem.replace(/(-cropped)?( \d+)?$/, '')].includes(alt) ? '' : alt;
+}
+
+type NodePos = () => number | undefined;
+
+interface Sizes {
+  // the block, as wide as the page
+  dom: HTMLElement;
+  // what the bars sit on
+  frame: HTMLElement;
+  // what gets the width, a picture itself or the frame around a video
+  sized: HTMLElement;
+  least: number;
+  most?: number;
+}
+
+// x draws a post no wider than this
+const POST_WIDTH = 550;
+
+// what is known about a picture, a video, a post, a website or the caption of code, changed from its own view
+const CHANGED_HERE = new Set(['image', 'codeBlock', 'webEmbed']);
+function saveImage(editor: Editor, getPos: NodePos, attrs: Record<string, unknown>): void {
+  const pos = getPos();
+  const current = typeof pos === 'number' ? editor.state.doc.nodeAt(pos) : null;
+  if (typeof pos !== 'number' || !current || !CHANGED_HERE.has(current.type.name)) return;
+  if (Object.entries(attrs).every(([key, value]) => current.attrs[key] === value)) return;
+  editor.view.dispatch(editor.state.tr.setNodeMarkup(pos, undefined, { ...current.attrs, ...attrs }));
+}
+
+// where a picture, a video or a post sits in the page and how wide it is, with a bar at each side that drags it
+// smaller or larger. a centred one grows both ways, one set to a side grows from that side. gives back what
+// shows a later version of the same block
+export function sizeAndPlace(
+  { dom, frame, sized, least, most = Infinity }: Sizes,
   node: ProseNode,
-  getPos: () => number | undefined,
+  getPos: NodePos,
   editor: Editor,
-) {
-  const save = (attrs: Record<string, unknown>) => {
-    const pos = getPos();
-    const current = typeof pos === 'number' ? editor.state.doc.nodeAt(pos) : null;
-    if (typeof pos !== 'number' || !current || current.type.name !== 'image') return;
-    if (Object.entries(attrs).every(([key, value]) => current.attrs[key] === value)) return;
-    editor.view.dispatch(editor.state.tr.setNodeMarkup(pos, undefined, { ...current.attrs, ...attrs }));
+): (node: ProseNode) => void {
+  let align: 'left' | 'right' | null = null;
+  const show = ({ attrs }: ProseNode) => {
+    sized.style.width = typeof attrs.width === 'number' ? `${attrs.width}px` : '';
+    align = attrs.align === 'left' || attrs.align === 'right' ? attrs.align : null;
+    for (const side of ['left', 'right']) dom.classList.toggle(`is-align-${side}`, align === side);
   };
+  show(node);
+  if (!editor.isEditable) return show;
+  for (const side of ['left', 'right'] as const) {
+    const handle = document.createElement('span');
+    handle.className = `image-resize is-${side}`;
+    handle.addEventListener('pointerdown', (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      const startX = event.clientX;
+      const start = sized.getBoundingClientRect().width;
+      const widest = Math.min(most, dom.getBoundingClientRect().width);
+      let next = start;
+      // a website in the frame would take the pointer while it passes over it
+      dom.classList.add('is-resizing');
+      const onMove = (move: PointerEvent) => {
+        const delta = (move.clientX - startX) * (side === 'right' ? 1 : -1) * (align ? 1 : 2);
+        next = Math.round(Math.min(widest, Math.max(Math.min(least, widest), start + delta)));
+        sized.style.width = `${next}px`;
+      };
+      const onUp = () => {
+        window.removeEventListener('pointermove', onMove);
+        window.removeEventListener('pointerup', onUp);
+        window.removeEventListener('pointercancel', onUp);
+        dom.classList.remove('is-resizing');
+        // as wide as it can be is the same as no width at all
+        if (next !== start) saveImage(editor, getPos, { width: next >= widest - 2 ? null : next });
+      };
+      window.addEventListener('pointermove', onMove);
+      window.addEventListener('pointerup', onUp);
+      window.addEventListener('pointercancel', onUp);
+    });
+    frame.appendChild(handle);
+  }
+  return show;
+}
+
+// the words under a picture, a video, a post or a block of code, shown when there are some or when they are asked for from the
+// block's menu
+export function captionUnder(dom: HTMLElement, node: ProseNode, getPos: NodePos, editor: Editor) {
   const caption = document.createElement('figcaption');
   caption.className = 'image-caption';
   caption.textContent = String(node.attrs.caption ?? '');
@@ -242,7 +352,7 @@ function pictureNotes(
     caption.addEventListener('blur', () => {
       const words = (caption.textContent ?? '').replace(/\s+/g, ' ').trim();
       if (!words) caption.hidden = true;
-      save({ caption: words });
+      saveImage(editor, getPos, { caption: words });
     });
   }
   dom.appendChild(caption);
@@ -262,27 +372,70 @@ function pictureNotes(
     });
   };
   document.addEventListener('morrow:caption', onAsk);
+  return {
+    show: ({ attrs }: ProseNode) => {
+      const words = String(attrs.caption ?? '');
+      if (caption.contains(document.activeElement) || caption.textContent === words) return;
+      caption.textContent = words;
+      caption.hidden = !words;
+    },
+    owns: (target: EventTarget | null) => target instanceof globalThis.Node && caption.contains(target),
+    destroy: () => document.removeEventListener('morrow:caption', onAsk),
+  };
+}
 
+// a picture's caption and its alt text, which describes it to someone who can't see it, behind a small ALT badge
+function pictureNotes(
+  dom: HTMLElement,
+  frame: HTMLElement,
+  img: HTMLImageElement,
+  node: ProseNode,
+  getPos: NodePos,
+  editor: Editor,
+) {
+  // the caption lines up with the sides of the picture rather than of the page
+  const holder = document.createElement('div');
+  holder.className = 'image-holder';
+  frame.replaceWith(holder);
+  holder.append(frame);
+  const caption = captionUnder(holder, node, getPos, editor);
+  let link = '';
+  const showLink = ({ attrs }: ProseNode) => {
+    link = String(attrs.link ?? '');
+    dom.classList.toggle('is-linked', !!link);
+    img.title = pageIdFromHref(link) ? t('editor.openLink') : link;
+  };
+  showLink(node);
+  img.addEventListener('click', (event) => {
+    if (!link || event.button !== 0) return;
+    event.preventDefault();
+    dom.dispatchEvent(new CustomEvent('morrow:picture-open', { bubbles: true, detail: { link, event } }));
+  });
   const badge = document.createElement('button');
   badge.type = 'button';
-  badge.className = `image-alt-badge${node.attrs.alt ? ' has-alt' : ''}`;
+  badge.className = 'image-alt-badge';
   badge.textContent = 'ALT';
-  badge.title = node.attrs.alt ? String(node.attrs.alt) : t('editor.altAdd');
+  let alt = '';
+  const showAlt = (updated: ProseNode) => {
+    const { attrs } = updated;
+    alt = writtenAlt(updated);
+    img.alt = String(attrs.alt ?? '');
+    badge.classList.toggle('has-alt', !!alt);
+    badge.title = alt || t('editor.altAdd');
+  };
+  showAlt(node);
   let box: HTMLElement | null = null;
   const close = () => {
     box?.remove();
     box = null;
   };
-  badge.addEventListener('mousedown', (event) => event.preventDefault());
-  badge.addEventListener('click', (event) => {
-    event.preventDefault();
-    event.stopPropagation();
+  const openAlt = () => {
     if (box) return close();
     box = document.createElement('div');
     box.className = 'image-alt-box';
     const input = document.createElement('textarea');
     input.rows = 2;
-    input.value = String(node.attrs.alt ?? '');
+    input.value = alt;
     input.placeholder = t('editor.altPlaceholder');
     input.readOnly = !editor.isEditable;
     input.addEventListener('keydown', (key) => {
@@ -291,29 +444,69 @@ function pictureNotes(
         input.blur();
       } else if (key.key === 'Escape') {
         key.preventDefault();
-        input.value = String(node.attrs.alt ?? '');
+        input.value = alt;
         input.blur();
       }
     });
     input.addEventListener('blur', () => {
-      if (editor.isEditable) save({ alt: input.value.replace(/\s+/g, ' ').trim() });
+      const words = input.value.replace(/\s+/g, ' ').trim();
+      if (editor.isEditable && words !== alt) saveImage(editor, getPos, { alt: words });
       close();
     });
     box.appendChild(input);
     frame.appendChild(box);
     input.focus();
+  };
+  badge.addEventListener('mousedown', (event) => event.preventDefault());
+  badge.addEventListener('click', (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    openAlt();
   });
+  // the block's menu asks to describe this picture
+  const onAsk = (event: Event) => {
+    if (!dom.isConnected || !(event.target instanceof globalThis.Node) || !event.target.contains(dom)) return;
+    if ((event as CustomEvent<number>).detail === getPos()) requestAnimationFrame(openAlt);
+  };
+  document.addEventListener('morrow:alt', onAsk);
   frame.appendChild(badge);
   const own = (target: EventTarget | null) =>
-    target instanceof globalThis.Node &&
-    (caption.contains(target) || badge.contains(target) || !!box?.contains(target));
+    caption.owns(target) ||
+    (target instanceof globalThis.Node && (badge.contains(target) || !!box?.contains(target)));
   return {
-    stopEvent: (event: Event) => own(event.target),
-    // a picture has nothing the editor reads back from it, the caption and alt text are saved by themselves.
-    // reading its changes rebuilt the picture each time it loaded
-    ignoreMutation: () => true,
-    destroy: () => document.removeEventListener('morrow:caption', onAsk),
+    show: (updated: ProseNode) => {
+      caption.show(updated);
+      showAlt(updated);
+      showLink(updated);
+    },
+    view: {
+      stopEvent: (event: Event) => own(event.target),
+      // a picture has nothing the editor reads back from it, the caption and alt text are saved by themselves.
+      // reading its changes rebuilt the picture each time it loaded
+      ignoreMutation: () => true,
+      destroy: () => {
+        caption.destroy();
+        document.removeEventListener('morrow:alt', onAsk);
+      },
+    },
   };
+}
+
+// another picture in the place of one, which keeps its width, its side, its caption and its link
+export async function replacePicture(editor: Editor, pos: number, file: File): Promise<void> {
+  const before = editor.state.doc.nodeAt(pos);
+  const [stored] = await storeFiles([file]);
+  if (!stored || editor.isDestroyed) return;
+  const node = editor.state.doc.nodeAt(pos);
+  // the page changed above it while the picture was being picked
+  if (node?.type.name !== 'image' || node.attrs.fileId !== before?.attrs.fileId) {
+    toast(t('editor.replaceMoved'), { tone: 'error' });
+    return;
+  }
+  const alt = writtenAlt(node) || stored.name.replace(/\.[^.]+$/, '');
+  editor.view.dispatch(
+    editor.state.tr.setNodeMarkup(pos, undefined, { ...node.attrs, fileId: stored.id, src: null, alt }),
+  );
 }
 
 export const FileAttachment = Node.create({
@@ -353,7 +546,22 @@ export const FileAttachment = Node.create({
       name.textContent = String(node.attrs.name ?? 'file');
       const meta = document.createElement('span');
       meta.className = 'file-meta';
-      meta.textContent = typeof node.attrs.size === 'number' ? formatBytes(node.attrs.size) : '';
+      const showSize = ({ attrs }: ProseNode) => {
+        meta.textContent = typeof attrs.size === 'number' ? formatBytes(attrs.size) : '';
+      };
+      showSize(node);
+      // a pdf stays where it was read to and a song plays on while the block is linked to
+      const update = (updated: ProseNode) => {
+        const { attrs } = updated;
+        if (
+          updated.type !== node.type ||
+          attrs.fileId !== node.attrs.fileId ||
+          attrs.name !== node.attrs.name
+        )
+          return false;
+        showSize(updated);
+        return true;
+      };
       const save = document.createElement('button');
       save.type = 'button';
       save.className = 'file-save';
@@ -365,8 +573,9 @@ export const FileAttachment = Node.create({
       dom.append(name, meta, save);
       // sound, video and pdfs play right on the page
       const kind = mediaKind(String(node.attrs.name ?? ''));
-      if (!kind) return { dom };
-      if (kind === 'pdf') return pdfView(dom, String(node.attrs.fileId ?? ''), editor.isEditable);
+      if (!kind) return { dom, update };
+      if (kind === 'pdf')
+        return { ...pdfView(dom, String(node.attrs.fileId ?? ''), editor.isEditable), update };
       const shell = document.createElement('div');
       shell.className = `media-block media-${kind}`;
       shell.contentEditable = 'false';
@@ -381,6 +590,7 @@ export const FileAttachment = Node.create({
       });
       return {
         dom: shell,
+        update,
         stopEvent: (event) => event.target === player,
         ignoreMutation: () => true,
       };
@@ -446,9 +656,7 @@ export function youtubeId(src: string): string | null {
 // like pictures from the web, the video only loads once asked, so opening a page never contacts anyone
 // a youtube video shows as its picture with a play button, and plays in the page when clicked. it is a
 // real link to the video, so a page exported to pdf keeps it clickable
-function youtubeEmbed(dom: HTMLElement, id: string): HTMLElement {
-  dom.className = 'image-block media-block media-youtube';
-  dom.replaceChildren();
+function youtubeEmbed(dom: HTMLElement, id: string): void {
   const card = document.createElement('a');
   card.className = 'youtube-card';
   card.href = `https://www.youtube.com/watch?v=${id}`;
@@ -480,7 +688,6 @@ function youtubeEmbed(dom: HTMLElement, id: string): HTMLElement {
     dom.replaceChildren(player);
   });
   dom.append(card);
-  return dom;
 }
 
 // a frame of a website loads once the window has been told to let it in. the window stops every page that
@@ -504,9 +711,7 @@ export function postId(src: string): string | null {
 
 // a post shows as a link to it, and loads from x by itself unless web content waits to be asked for in Settings.
 // x's own embed tells the page how tall the post is, so the frame fits it
-function postEmbed(dom: HTMLElement, src: string, id: string): HTMLElement {
-  dom.className = 'image-block media-block media-post';
-  dom.replaceChildren();
+function postEmbed(dom: HTMLElement, src: string, id: string): void {
   const card = document.createElement('a');
   card.className = 'post-card';
   card.href = src;
@@ -561,7 +766,6 @@ function postEmbed(dom: HTMLElement, src: string, id: string): HTMLElement {
   dom.append(card);
   // shown straight away unless web content waits to be asked for in Settings
   if (getPreferences().webContent) show();
-  return dom;
 }
 
 function safeJson(text: string): unknown {
@@ -631,18 +835,27 @@ export function mediaNodes(files: FileMeta[]) {
 }
 
 // stores the files first and only then inserts blocks that point at them
-export async function insertFiles(editor: Editor, files: File[], at?: number): Promise<void> {
+export async function insertFiles(
+  editor: Editor,
+  files: File[],
+  at?: number,
+  dropped = false,
+): Promise<void> {
   const stored = await storeFiles(files);
   if (stored.length === 0 || editor.isDestroyed) return;
-  const position = at ?? editor.state.selection.to;
+  const position = Math.min(at ?? editor.state.selection.to, editor.state.doc.content.size);
+  const media = mediaNodes(stored).map((node) => editor.schema.nodeFromJSON(node));
+  const inList = mediaInList(editor.state, position, media, dropped);
+  if (inList) {
+    editor.view.dispatch(inList.scrollIntoView());
+    editor.commands.focus();
+    return;
+  }
   // the empty line after the media takes the cursor, so typing never replaces the new block
   editor
     .chain()
     .focus()
-    .insertContentAt(Math.min(position, editor.state.doc.content.size), [
-      ...mediaNodes(stored),
-      { type: 'paragraph' },
-    ])
+    .insertContentAt(position, [...mediaNodes(stored), { type: 'paragraph' }])
     .run();
 }
 
@@ -814,33 +1027,35 @@ async function copyWithImages(view: EditorView, slice: Slice): Promise<void> {
     ]);
 }
 
-// blocks picked in the margin are copied whole, pictures at either end included, which a text selection
-// spread over them would leave out. pictures then go to other apps as part of the copied html
+// picked blocks are copied whole, wherever on the page they are. pictures then go to other apps as part of the
+// copied html
 function copyBlocks(view: EditorView, event: ClipboardEvent, cut: boolean): boolean {
-  const range = selectedBlocks(view.state);
-  const slice = range ? view.state.doc.slice(range.from, range.to) : view.state.selection.content();
-  if (!range && view.state.selection.empty) return false;
+  const { selection } = view.state;
+  if (selection.empty) return false;
+  const picked = selection instanceof BlocksSelection;
+  const slice = selection.content();
   let pictures = false;
   slice.content.descendants((node) => {
     if (node.type.name === 'image' && node.attrs.fileId) pictures = true;
     return !pictures;
   });
-  // blocks picked in the margin, or words with pictures among them, are written here rather than left to
-  // the web view, so the copy with the pictures inside it that follows is the only other write
-  if ((range || pictures) && event.clipboardData) {
+  // picked blocks, or words with pictures among them, are written here rather than left to the web view, so the
+  // copy with the pictures inside it that follows is the only other write
+  if ((picked || pictures) && event.clipboardData) {
     const { dom, text } = view.serializeForClipboard(slice);
     event.clipboardData.clearData();
     event.clipboardData.setData('text/html', dom.innerHTML);
     event.clipboardData.setData('text/plain', text);
     event.preventDefault();
     if (cut) {
-      const from = range?.from ?? view.state.selection.from;
-      const to = range?.to ?? view.state.selection.to;
-      view.dispatch(view.state.tr.delete(from, to).scrollIntoView());
+      const { tr } = view.state;
+      if (picked) tr.deleteSelection();
+      else tr.delete(selection.from, selection.to);
+      view.dispatch(tr.scrollIntoView());
     }
   }
   if (pictures) setTimeout(() => void copyWithImages(view, slice).catch(() => {}), 0);
-  return range !== null || pictures;
+  return picked || pictures;
 }
 
 // a picture or video copied in the file manager reaches the page on windows as its name alone. its name is
@@ -900,7 +1115,7 @@ export const FileDrop = Extension.create({
             if (moved || files.length === 0) return false;
             event.preventDefault();
             const position = view.posAtCoords({ left: event.clientX, top: event.clientY })?.pos;
-            void insertFiles(editor, files, position);
+            void insertFiles(editor, files, position, true);
             return true;
           },
         },

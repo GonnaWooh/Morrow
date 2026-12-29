@@ -1,7 +1,7 @@
 // turns a change of layout into file operations the desktop shell carries out in order
 import type { PageId } from '../model';
 import type { Layout, Placement } from './layout';
-import { pathKey, basename, dirname, joinPath } from './paths';
+import { basename, dirname, joinPath, pathKey } from './paths';
 
 export type VaultOp =
   // expect is the text the file must still have, null when it must not exist yet, absent to skip the check
@@ -10,6 +10,8 @@ export type VaultOp =
   | { op: 'rename'; from: string; to: string; optional?: boolean }
   // moves the file to the system trash rather than deleting it
   | { op: 'remove'; path: string }
+  // makes a folder that holds nothing yet, one that is there already stays as it is
+  | { op: 'mkdir'; path: string }
   // removes a folder only when it is empty
   | { op: 'rmdir'; path: string }
   // deletes one of morrow's own files for good, used for history that must not outlive encryption
@@ -135,7 +137,7 @@ export function movedPath(moves: FolderMoves, path: string): string {
         best = move;
     }
     if (!best) break;
-    const next = [best[1], ...current.split('/').slice(best[0].split('/').length)].join('/');
+    const next = joinPath(best[1], ...current.split('/').slice(best[0].split('/').length));
     if (next === current) break;
     current = next;
   }

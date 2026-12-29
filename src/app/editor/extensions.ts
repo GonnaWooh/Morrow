@@ -19,16 +19,20 @@ import { FileAttachment, FileDrop, Image } from './Media';
 import type { BlockMenuRequest } from './BlockHandle';
 import { CopyFromInside, MarkdownPaste, PasteOnEmptyLine } from './MarkdownPaste';
 import { MultiSelect } from './MultiSelect';
-import { ColumnGrip } from './ColumnGrip';
+import { ColumnGrip, ColumnKeys } from './ColumnGrip';
+import { ColumnResize } from './ColumnResize';
 import { CustomEmojiText } from './CustomEmojiText';
 import { PageLink } from './PageLink';
 import type { PageLinkOptions } from './PageLink';
+import { CommentMark } from './Comments';
 import { SlashCommand } from './SlashCommand';
+import type { SlashOptions } from './SlashCommand';
 import { Spelling } from './Spelling';
 import { TextDirection } from './TextDirection';
 import { Bookmark, LinkMention, WebEmbed } from './WebBlocks';
-import { IndentedLines, KeepTab, lineContent, LineEdges } from './turnInto';
-import { Plugin, PluginKey, TextSelection } from '@tiptap/pm/state';
+import { foldSection, lineToToggle } from './foldSection';
+import { DividerKeys, IndentedLines, KeepTab, LineEdges } from './turnInto';
+import { Plugin, PluginKey } from '@tiptap/pm/state';
 import { Fragment, Slice } from '@tiptap/pm/model';
 import type { Node as PMNode } from '@tiptap/pm/model';
 import { Column, Columns, DateMention, RepeatingTasks, TableOfContents } from './Structure';
@@ -38,11 +42,13 @@ export interface ExtensionOptions extends PageLinkOptions {
   onBlockMenu: (request: BlockMenuRequest) => void;
   resolvePage: (title: string) => string | null;
   openTag: (tag: string) => void;
-  createChild: (kind: 'page' | 'database' | 'canvas') => string | null;
+  createChild: SlashOptions['createChild'];
   // opens a page made with /page, once its link is in this page
   openChild?: (id: string) => void;
   openDate: (date: Date) => void;
   dateMenu?: (date: Date, anchor: HTMLElement, time: string | null) => void;
+  // what an empty editor says, when it is not a page
+  placeholder?: () => string;
 }
 
 // obsidian block ids live on paragraphs and are written back as " ^id". pressing enter at the end of one
@@ -81,7 +87,7 @@ const BlockIds = Extension.create({
   addGlobalAttributes() {
     return [
       {
-        types: ['paragraph'],
+        types: ['paragraph', 'image', 'fileAttachment'],
         attributes: {
           blockId: {
             default: null,
@@ -153,6 +159,15 @@ const CodePreview = Extension.create({
       {
         types: ['codeBlock'],
         attributes: {
+          caption: {
+            default: null,
+            keepOnSplit: false,
+            parseHTML: (element) =>
+              element.getAttribute('data-caption') ??
+              element.closest('figure')?.querySelector('figcaption')?.textContent?.trim() ??
+              null,
+            renderHTML: (attrs) => (attrs.caption ? { 'data-caption': attrs.caption } : {}),
+          },
           preview: {
             default: null,
             keepOnSplit: false,
@@ -203,7 +218,8 @@ const BlockBackground = Extension.create({
 });
 
 // a toggle's title can be a heading, the way notion's toggle headings fold a whole section away. the level
-// lives on the title, so opening and closing the toggle never touches it
+// lives on the title, so opening and closing the toggle never touches it. it is a heading to a screen reader too,
+// and to the bookmarks of a page saved as a pdf
 const ToggleSummary = DetailsSummary.extend({
   addAttributes() {
     return {
@@ -213,7 +229,8 @@ const ToggleSummary = DetailsSummary.extend({
           const level = Number(element.getAttribute('data-level'));
           return level >= 1 && level <= 6 ? level : null;
         },
-        renderHTML: (attributes) => (attributes.level ? { 'data-level': String(attributes.level) } : {}),
+        renderHTML: ({ level }) =>
+          level ? { 'data-level': String(level), role: 'heading', 'aria-level': String(level) } : {},
       },
     };
   },
@@ -256,7 +273,7 @@ const LetteredShortcut = Extension.create({
 });
 
 // > and a space at the start of a line turns that line into a toggle's title, a heading keeping its level,
-// with an empty line inside to write in. # to ###### and a space at the start of a toggle's title make it a
+// with the blocks under it folded inside, or an empty line to write in. # to ###### and a space at the start of a toggle's title make it a
 // toggle heading
 const ToggleShortcut = Extension.create({
   name: 'toggleShortcut',
@@ -266,33 +283,14 @@ const ToggleShortcut = Extension.create({
       new InputRule({
         find: /^\s*>\s$/,
         handler: ({ state, range, chain }) => {
-          const $from = state.doc.resolve(range.from);
-          const line = $from.parent;
-          const { details, detailsSummary, detailsContent, paragraph } = state.schema.nodes;
-          const start = $from.before();
-          const parent = $from.node($from.depth - 1);
-          const index = $from.index($from.depth - 1);
-          const fits =
-            details &&
-            detailsSummary &&
-            detailsContent &&
-            paragraph &&
-            (line.type.name === 'paragraph' || line.type.name === 'heading') &&
-            parent.canReplaceWith(index, index + 1, details);
-          if (!fits) {
-            chain().deleteRange(range).setDetails().run();
-            return;
-          }
+          const line = state.doc.resolve(range.from).parent;
           const { tr } = state;
           tr.delete(range.from, range.to);
-          const rest = tr.doc.nodeAt(start)!;
-          const level = line.type.name === 'heading' ? (line.attrs.level as number) : null;
-          const toggle = details.create({ open: true }, [
-            detailsSummary.create(level ? { level } : null, lineContent(detailsSummary, rest)),
-            detailsContent.create(null, paragraph.create()),
-          ]);
-          tr.replaceWith(start, start + rest.nodeSize, toggle);
-          tr.setSelection(TextSelection.create(tr.doc, start + 2));
+          if (!lineToToggle(tr, line.type.name === 'heading' ? (line.attrs.level as number) : null)) {
+            chain().setDetails().run();
+            return;
+          }
+          foldSection(tr);
         },
       }),
       new InputRule({
@@ -361,6 +359,7 @@ export function createExtensions(options: ExtensionOptions): AnyExtension[] {
     CodeBlock,
     Highlight,
     TextColor,
+    CommentMark,
     RawBlock,
     ...mathExtensions(),
     MathViewTracker,
@@ -368,6 +367,7 @@ export function createExtensions(options: ExtensionOptions): AnyExtension[] {
     TaskList,
     TaskItem.configure({ nested: true }),
     IndentedLines,
+    DividerKeys,
     LineEdges,
     KeepTab,
     // columns are dragged wider or narrower at their edges, the widths are kept in the file
@@ -384,6 +384,7 @@ export function createExtensions(options: ExtensionOptions): AnyExtension[] {
           return node.attrs.level
             ? t('editor.headingPlaceholder', { level: node.attrs.level })
             : t('editor.toggleTitlePlaceholder');
+        if (options.placeholder) return editor.isEmpty ? options.placeholder() : '';
         if (editor.isEmpty) return t('editor.placeholderEmpty');
         return t('editor.placeholder');
       },
@@ -391,6 +392,7 @@ export function createExtensions(options: ExtensionOptions): AnyExtension[] {
     PageLink.configure({
       getTitle: options.getTitle,
       ...(options.getIcon ? { getIcon: options.getIcon } : {}),
+      ...(options.getBlockText ? { getBlockText: options.getBlockText } : {}),
       subscribe: options.subscribe,
       open: options.open,
       findPages: options.findPages,
@@ -414,6 +416,8 @@ export function createExtensions(options: ExtensionOptions): AnyExtension[] {
     Columns,
     Column,
     ColumnGrip,
+    ColumnKeys,
+    ColumnResize,
     Tabs,
     Tab,
     TableOfContents,

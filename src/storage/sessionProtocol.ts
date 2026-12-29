@@ -2,7 +2,7 @@
 import type { Command } from '../core/commands';
 import type { DocNode, FileId, FileMeta, PageId, PageMeta, Snapshot, WorkspaceState } from '../core/model';
 import type { Result } from '../core/result';
-import type { ExternalPatch, FilePlace, StoredFile } from './repository';
+import type { ExternalPatch, FilePlace, NewFile, StoredFile } from './repository';
 import type { SaveStatus } from './saveQueue';
 
 export interface SaveQueueLike {
@@ -36,7 +36,7 @@ export interface SessionLike {
   activity(): Record<string, number>;
   readMeta(name: string): Promise<string | null>;
   writeMeta(name: string, text: string): Promise<void>;
-  addFiles(files: StoredFile[], place?: FilePlace): Promise<Result<FileMeta[]>>;
+  addFiles(files: NewFile[], place?: FilePlace): Promise<Result<FileMeta[]>>;
   getFile(id: FileId): Promise<StoredFile | null>;
   listFiles(): Promise<FileMeta[]>;
   deleteFiles(ids: FileId[]): Promise<void>;

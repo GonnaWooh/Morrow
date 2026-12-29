@@ -1,18 +1,22 @@
 import {
   BookOpen,
   Archive,
+  Bell,
   CalendarDays,
   CheckSquare,
   ChevronDown,
   ChevronRight,
   FileText,
   FileUp,
+  Folder,
   FolderOpen,
   FolderPlus,
   GraduationCap,
   Hash,
   Home,
   LayoutDashboard,
+  PenLine,
+  Waypoints,
   LayoutTemplate,
   Lock,
   MoreHorizontal,
@@ -27,10 +31,12 @@ import {
   Table2,
   Trash2,
   Paperclip,
+  Vault,
   X,
 } from 'lucide-react';
 import type { LucideIcon } from 'lucide-react';
-import { Fragment, memo, useDeferredValue, useMemo, useRef, useState } from 'react';
+import { Fragment, memo, useDeferredValue, useId, useMemo, useRef, useState } from 'react';
+import { canvasMode } from '../../core/canvas';
 import { displayTitle } from '../../core/model';
 import type { PageId, PageMeta, WorkspaceState } from '../../core/model';
 import { collectTasks } from '../../core/tasks';
@@ -48,23 +54,25 @@ import { collectTags } from '../../core/tags';
 import { findTemplatesPage, listTemplates } from '../../core/templates';
 import {
   addPageToSection,
+  leaveSections,
   placeInSection,
   togglePageInSection,
   useSidebarSections,
 } from '../sidebarSections';
 import { useReviewLog } from '../review';
+import { useUnreadCount } from '../notifications';
 import { formatShortcut, runAction } from '../actions';
 import { t, useTranslation } from '../i18n';
 import { canOpenFolders, desktop } from '../platform/desktop';
-import { useVaultName } from '../platform/vault';
-import { chooseVaultFolder, createVault, switchVault } from '../vaults';
-import { getSession } from '../workspace';
-import { createPage, expandPage, importMarkdown, movePage, toggleFavorite, trashPage } from '../operations';
+import { useVaultLook, vaultIcon } from '../platform/vault';
+import { chooseVaultFolder, switchVault } from '../vaults';
+import { importMarkdown } from '../importFiles';
+import { createPage, expandPage, movePage, toggleFavorite, trashPage } from '../operations';
 import { getPreferences, setPreferences, SIDEBAR_GROUPS, usePreferences } from '../platform/preferences';
 import type { SidebarItem, SidebarModule } from '../platform/preferences';
 import { navigate, openPage, useActiveRoute } from '../router';
 import { openDialog, setUi, useUi } from '../ui';
-import { run, useWorkspace } from '../workspace';
+import { getSession, getState, run, useWorkspace } from '../workspace';
 import { Menu } from './Menu';
 import { pageMenuEntries } from './pageMenu';
 import { Emoji } from './Emoji';
@@ -77,16 +85,28 @@ const FAVORITE_DRAG_TYPE = 'application/x-morrow-favorite';
 
 type DropZone = 'before' | 'inside' | 'after';
 
+// the page being dragged and the tree it is dragged from. Pages and each section are trees of their own, and
+// a page goes from one to another
+let dragged: { id: PageId; tree: string } | null = null;
+const setDragged = (page: typeof dragged) => void (dragged = page);
+
+// a canvas is made as a mind map, as handwriting or as neither, and stays that
+function canvasIcon(page: PageMeta): LucideIcon {
+  const mode = canvasMode(getState().docs[page.id]);
+  return mode === 'mindmap' ? Waypoints : mode === 'handwriting' ? PenLine : LayoutDashboard;
+}
+
 export function pageIcon(page: PageMeta): LucideIcon {
   if (page.kind === 'journal') return BookOpen;
   if (page.kind === 'database') return Table2;
-  if (page.kind === 'canvas') return LayoutDashboard;
+  if (page.kind === 'canvas') return canvasIcon(page);
   if (page.kind === 'templates') return LayoutTemplate;
+  if (page.kind === 'folder') return Folder;
   if (page.dailyDate) return CalendarDays;
   return FileText;
 }
 
-export function PageIcon({ page }: { page: PageMeta }) {
+export function PageIcon({ page, open }: { page: PageMeta; open?: boolean }) {
   if (page.encrypted) return <Lock size={15} strokeWidth={1.75} className="icon-kind-locked" />;
   if (page.icon) return <Emoji emoji={page.icon} />;
   // each kind of page has its own colour when colourful pages are on
@@ -94,16 +114,27 @@ export function PageIcon({ page }: { page: PageMeta }) {
   const props = { size: 15, strokeWidth: 1.75, className: `icon-kind-${kind}` };
   if (page.kind === 'journal') return <BookOpen {...props} />;
   if (page.kind === 'database') return <Table2 {...props} />;
-  if (page.kind === 'canvas') return <LayoutDashboard {...props} />;
+  if (page.kind === 'canvas') {
+    const mode = canvasMode(getState().docs[page.id]);
+    if (mode === 'mindmap') return <Waypoints {...props} />;
+    if (mode === 'handwriting') return <PenLine {...props} />;
+    return <LayoutDashboard {...props} />;
+  }
   if (page.kind === 'templates') return <LayoutTemplate {...props} />;
+  if (page.kind === 'folder') return open ? <FolderOpen {...props} /> : <Folder {...props} />;
   if (page.dailyDate) return <CalendarDays {...props} />;
   return <FileText {...props} />;
 }
 
-// the four kinds of page a person can make from the sidebar or a page's menu
+// the kinds of page a person can make from the sidebar or a page's menu
 export function newPageEntries(parentId: PageId | null) {
   return [
     { label: t('sidebar.page'), icon: FileText, onSelect: () => createPage({ parentId }) },
+    {
+      label: t('sidebar.folder'),
+      icon: Folder,
+      onSelect: () => createPage({ parentId, kind: 'folder' }),
+    },
     {
       label: t('sidebar.database'),
       icon: Table2,
@@ -113,6 +144,16 @@ export function newPageEntries(parentId: PageId | null) {
       label: t('sidebar.canvas'),
       icon: LayoutDashboard,
       onSelect: () => createPage({ parentId, kind: 'canvas' }),
+    },
+    {
+      label: t('sidebar.mindMap'),
+      icon: Waypoints,
+      onSelect: () => createPage({ parentId, kind: 'mindmap' }),
+    },
+    {
+      label: t('sidebar.handwriting'),
+      icon: PenLine,
+      onSelect: () => createPage({ parentId, kind: 'handwriting' }),
     },
     {
       label: t('sidebar.fromTemplate'),
@@ -129,6 +170,7 @@ function NavItem({
   onClick,
   hint,
   count,
+  badge,
 }: {
   icon: LucideIcon;
   label: string;
@@ -136,6 +178,8 @@ function NavItem({
   onClick: () => void;
   hint?: string;
   count?: number;
+  // a count that asks to be looked at, such as unread notifications, in the accent rather than muted
+  badge?: { count: number; label: string };
 }) {
   return (
     <button
@@ -147,13 +191,30 @@ function NavItem({
       <Icon size={16} strokeWidth={1.75} />
       <span className="nav-label">{label}</span>
       {count !== undefined && count > 0 && <span className="nav-count">{count}</span>}
+      {badge && badge.count > 0 && (
+        <span className="nav-badge" aria-label={badge.label}>
+          {badge.count > 99 ? '99+' : badge.count}
+        </span>
+      )}
       {hint && <kbd className="nav-hint">{hint}</kbd>}
     </button>
   );
 }
 
+// a section's name, which folds the section away and opens it again
+function SectionHeading({ name, open, onToggle }: { name: string; open: boolean; onToggle: () => void }) {
+  return (
+    <h2 className="sidebar-heading">
+      <button type="button" className="sidebar-fold" aria-expanded={open} onClick={onToggle}>
+        <span className="sidebar-fold-name">{name}</span>
+        <ChevronRight size={12} strokeWidth={2} className={open ? 'is-open' : ''} aria-hidden="true" />
+      </button>
+    </h2>
+  );
+}
+
 export function Sidebar() {
-  const { t } = useTranslation();
+  const { t, tp } = useTranslation();
   // the sidebar catches up just after typing, so its counts and tree never hold up a keystroke
   const state = useDeferredValue(useWorkspace());
   const route = useActiveRoute();
@@ -180,6 +241,23 @@ export function Sidebar() {
     [customSections],
   );
   const [dropSection, setDropSection] = useState<string | null>(null);
+  // a page is renamed in its row, so every section is open while that goes on
+  const renaming = useUi().renaming !== null;
+  const isOpen = (section: string) => renaming || !prefs.foldedSections.includes(section);
+  const heading = (section: string, name: string) => (
+    <SectionHeading
+      name={name}
+      open={isOpen(section)}
+      onToggle={() => {
+        const folded = getPreferences().foldedSections;
+        setPreferences({
+          foldedSections: folded.includes(section)
+            ? folded.filter((id) => id !== section)
+            : [...folded, section],
+        });
+      }}
+    />
+  );
   const [favoriteMenu, setFavoriteMenu] = useState<{ id: PageId; anchor: HTMLElement } | null>(null);
   // templates have a section of their own rather than sitting among the pages
   const templatesPage = useMemo(() => findTemplatesPage(state), [state]);
@@ -191,13 +269,14 @@ export function Sidebar() {
   const reviewLog = useReviewLog();
   const cards = useMemo(() => collectCards(state), [state]);
   const dueCount = useMemo(() => dueCards(cards, reviewLog, new Date()).length, [cards, reviewLog]);
+  const unread = useUnreadCount();
   const [newMenu, setNewMenu] = useState<HTMLElement | null>(null);
   const [vaultMenu, setVaultMenu] = useState<{
     anchor: HTMLElement;
-    recent: Array<{ path: string; name: string; exists: boolean }>;
+    recent: Array<{ path: string; name: string; icon?: string | null; exists: boolean }>;
   } | null>(null);
   const location = getSession().location;
-  const shownVaultName = useVaultName(location);
+  const { name: shownVaultName, icon: shownVaultIcon } = useVaultLook(location);
   // the journal is lit for its own view and for any daily note open
   const inJournal =
     route.name === 'journal' ||
@@ -329,8 +408,8 @@ export function Sidebar() {
   const sectionItems: Record<SectionItem, React.ReactNode> = {
     favorites: shown('favorites') && favorites.length > 0 && (
       <section className="sidebar-section" aria-label={t('sidebar.favorites')}>
-        <h2 className="sidebar-heading">{t('sidebar.favorites')}</h2>
-        <ul className="flat-list">
+        {heading('favorites', t('sidebar.favorites'))}
+        <ul className="flat-list" hidden={!isOpen('favorites')}>
           {favorites.map((page) => {
             return (
               <li key={page.id}>
@@ -416,6 +495,8 @@ export function Sidebar() {
             aria-label={section.name}
             onDragOver={(event) => {
               if (!event.dataTransfer.types.includes(PAGE_DRAG_TYPE)) return;
+              // over a page of the section, which shows where the drop goes itself
+              if (event.defaultPrevented) return setDropSection(null);
               event.preventDefault();
               // the page tree lets its rows only be moved, a drop asking to link them is refused
               event.dataTransfer.dropEffect = 'move';
@@ -427,15 +508,17 @@ export function Sidebar() {
             onDrop={(event) => {
               const id = event.dataTransfer.getData(PAGE_DRAG_TYPE);
               setDropSection(null);
-              if (!id) return;
+              if (!id || event.defaultPrevented) return;
               event.preventDefault();
               void addPageToSection(section.id, id);
             }}
           >
-            <h2 className="sidebar-heading">{section.name}</h2>
-            {pages.length === 0 && <p className="sidebar-section-hint">{t('sidebar.sectionEmpty')}</p>}
+            {heading(section.id, section.name)}
+            {isOpen(section.id) && pages.length === 0 && (
+              <p className="sidebar-section-hint">{t('sidebar.sectionEmpty')}</p>
+            )}
             {/* a tree of its own, each page with its subpages under it, the way Pages shows them */}
-            {pages.length > 0 && (
+            {isOpen(section.id) && pages.length > 0 && (
               <PageTree
                 state={state}
                 activeId={activeId}
@@ -451,10 +534,30 @@ export function Sidebar() {
           </section>
         );
       }),
+    // a page dragged out of a section comes back anywhere on Pages, or right where it is dropped in the tree
     pages: (
-      <section className="sidebar-section" aria-label={t('sidebar.pagesHeading')}>
+      <section
+        className={`sidebar-section${dropSection === 'pages' ? ' is-drop-target' : ''}`}
+        aria-label={t('sidebar.pagesHeading')}
+        onDragOver={(event) => {
+          if (event.defaultPrevented) return setDropSection(null);
+          if (!dragged || !inSections.has(dragged.id)) return;
+          event.preventDefault();
+          event.dataTransfer.dropEffect = 'move';
+          setDropSection('pages');
+        }}
+        onDragLeave={(event) => {
+          if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setDropSection(null);
+        }}
+        onDrop={(event) => {
+          setDropSection(null);
+          if (event.defaultPrevented || !dragged) return;
+          event.preventDefault();
+          void leaveSections(dragged.id);
+        }}
+      >
         <div className="sidebar-heading-row">
-          <h2 className="sidebar-heading">{t('sidebar.pagesHeading')}</h2>
+          {heading('pages', t('sidebar.pagesHeading'))}
           <button
             type="button"
             className="icon-button small"
@@ -466,7 +569,7 @@ export function Sidebar() {
             <Plus size={15} strokeWidth={1.75} />
           </button>
         </div>
-        {live.length === 0 ? (
+        {!isOpen('pages') ? null : live.length === 0 ? (
           <div className="sidebar-empty">
             <p>{t('sidebar.noPages')}</p>
             <button type="button" className="link-button" onClick={() => createPage()}>
@@ -502,6 +605,15 @@ export function Sidebar() {
         onClick={go(() => navigate({ name: 'trash' }))}
       />
     ),
+    notifications: shown('notifications') && (
+      <NavItem
+        icon={Bell}
+        label={t('sidebar.notifications')}
+        active={route.name === 'notifications'}
+        badge={{ count: unread, label: tp('notifications.unread', unread, { count: unread }) }}
+        onClick={go(() => navigate({ name: 'notifications' }))}
+      />
+    ),
     settings: (
       <NavItem icon={Settings} label={t('settings.title')} onClick={() => openDialog({ kind: 'settings' })} />
     ),
@@ -525,7 +637,13 @@ export function Sidebar() {
               void desktop?.vault?.state().then((vaults) => setVaultMenu({ anchor, recent: vaults.recent }));
             }}
           >
-            <Logo size={20} />
+            {shownVaultIcon ? (
+              <span className="brand-icon" aria-hidden>
+                <Emoji emoji={shownVaultIcon} />
+              </span>
+            ) : (
+              <Logo size={20} />
+            )}
             <span className="brand-name">{shownVaultName}</span>
             <ChevronDown size={13} className="brand-chevron" />
           </button>
@@ -610,6 +728,9 @@ export function Sidebar() {
               .filter((item) => item.exists)
               .map((item) => ({
                 label: item.name,
+                // each vault has an icon, its own or a plain one, so its name lines up with the rows below
+                icon: Vault,
+                emoji: vaultIcon(item.icon),
                 checked: item.path === location,
                 onSelect: () => {
                   if (item.path !== location) void switchVault(item.path);
@@ -625,7 +746,11 @@ export function Sidebar() {
                     onSelect: () => void chooseVaultFolder(),
                   },
                 ]),
-            { label: t('sidebar.createNewVault'), icon: FolderPlus, onSelect: () => void createVault() },
+            {
+              label: t('sidebar.createNewVault'),
+              icon: FolderPlus,
+              onSelect: () => openDialog({ kind: 'newVault' }),
+            },
             {
               label: t('sidebar.showVaultFolder'),
               icon: FolderOpen,
@@ -687,7 +812,7 @@ const PageTree = memo(function PageTree({
   const ui = useUi();
   const [drop, setDrop] = useState<{ id: PageId; zone: DropZone } | null>(null);
   const [menu, setMenu] = useState<{ id: PageId; anchor: HTMLElement } | null>(null);
-  const dragging = useRef<PageId | null>(null);
+  const tree = useId();
   const treeRef = useRef<HTMLUListElement>(null);
   // how many subpages each folder shows, a journal of years opens with its latest days and the rest on request
   const [limits, setLimits] = useState<Record<string, number>>({});
@@ -696,39 +821,59 @@ const PageTree = memo(function PageTree({
     () => new Set(activeId ? ancestorsOf(state.pages, activeId).map((page) => page.id) : []),
     [activeId, state.pages],
   );
+  // folders closed by hand around the open page, until another page is opened
+  const [closed, setClosed] = useState<{ around: PageId | null; ids: PageId[] }>({ around: null, ids: [] });
   const expandedSet = useMemo(() => {
     const set = new Set(expanded);
     // the open page is always revealed
-    if (activeId) for (const ancestor of ancestorsOf(state.pages, activeId)) set.add(ancestor.id);
+    if (activeId)
+      for (const ancestor of ancestorsOf(state.pages, activeId))
+        if (closed.around !== activeId || !closed.ids.includes(ancestor.id)) set.add(ancestor.id);
     return set;
-  }, [expanded, activeId, state.pages]);
+  }, [expanded, activeId, state.pages, closed]);
 
   const toggle = (id: PageId) => {
     const current = getPreferences().expanded;
     if (expandedSet.has(id)) {
       setPreferences({ expanded: current.filter((item) => item !== id) });
-      if (activeId && ancestorsOf(state.pages, activeId).some((page) => page.id === id)) openPage(id);
-    } else setPreferences({ expanded: [...current, id] });
+      if (activeId && ancestorIds.has(id)) {
+        if (state.pages[id]?.kind === 'folder')
+          setClosed({ around: activeId, ids: [...(closed.around === activeId ? closed.ids : []), id] });
+        else openPage(id);
+      }
+    } else {
+      setClosed({ ...closed, ids: closed.ids.filter((item) => item !== id) });
+      setPreferences({ expanded: [...current.filter((item) => item !== id), id] });
+    }
   };
 
-  const onDrop = (target: PageMeta, zone: DropZone) => {
-    const id = dragging.current;
-    dragging.current = null;
+  // where a page let go here would go. one from elsewhere joins the pages at the top of a section, it only
+  // goes inside one of them when it is in the section already
+  const zoneOver = (target: PageMeta, zone: DropZone): DropZone | null => {
+    if (!dragged || dragged.id === target.id || isDescendantOf(state.pages, target.id, dragged.id))
+      return null;
+    return zone === 'inside' && dragged.tree !== tree && roots?.includes(target.id) ? 'after' : zone;
+  };
+
+  const onDrop = (target: PageMeta, over: DropZone): boolean => {
+    const zone = zoneOver(target, over);
+    const id = dragged?.id;
     setDrop(null);
-    if (!id || id === target.id) return;
+    if (!id || !zone) return false;
+    setDragged(null);
     // the top of a section's tree is in the section's own order, not where the pages are in the vault
     if (zone !== 'inside' && onRootDrop && roots?.includes(target.id)) {
       onRootDrop(id, target.id, zone);
-      return;
+      return true;
     }
-    if (zone === 'inside') {
-      if (movePage(id, target.id)) expandPage(target.id);
-      return;
-    }
-    const parentId = effectiveParent(state.pages, target);
+    const parentId = zone === 'inside' ? target.id : effectiveParent(state.pages, target);
     const siblings = childrenOf(state.pages, parentId).filter((page) => page.id !== id);
     const index = siblings.findIndex((page) => page.id === target.id) + (zone === 'after' ? 1 : 0);
-    movePage(id, parentId, index);
+    if (!movePage(id, parentId, ...(zone === 'inside' ? [] : [index]))) return true;
+    if (zone === 'inside') expandPage(target.id);
+    // given a place among the pages of the vault, it no longer shows in a section
+    void leaveSections(id);
+    return true;
   };
 
   const onKeyDown = (event: React.KeyboardEvent) => {
@@ -762,6 +907,10 @@ const PageTree = memo(function PageTree({
         break;
       case 'Enter':
         event.preventDefault();
+        if (page.kind === 'folder') {
+          toggle(id);
+          break;
+        }
         openPage(id);
         setUi({ mobileSidebar: false });
         break;
@@ -829,15 +978,12 @@ const PageTree = memo(function PageTree({
             menuOpen={menu?.id === page.id}
             onToggle={toggle}
             onMenu={(anchor) => setMenu({ id: page.id, anchor })}
-            onDragStart={() => (dragging.current = page.id)}
-            onDragOverZone={(zone) => {
-              const id = dragging.current;
-              if (!id || id === page.id || isDescendantOf(state.pages, page.id, id)) {
-                setDrop(null);
-                return false;
-              }
-              if (drop?.id !== page.id || drop.zone !== zone) setDrop({ id: page.id, zone });
-              return true;
+            onDragStart={() => setDragged({ id: page.id, tree })}
+            onDragOverZone={(over) => {
+              const zone = zoneOver(page, over);
+              if (!zone) setDrop(null);
+              else if (drop?.id !== page.id || drop.zone !== zone) setDrop({ id: page.id, zone });
+              return zone !== null;
             }}
             onDragLeave={() => setDrop((current) => (current?.id === page.id ? null : current))}
             onDrop={(zone) => onDrop(page, zone)}
@@ -877,7 +1023,10 @@ const PageTree = memo(function PageTree({
         aria-label={label ?? t('sidebar.pagesHeading')}
         ref={treeRef}
         onKeyDown={onKeyDown}
-        onDragEnd={() => setDrop(null)}
+        onDragEnd={() => {
+          setDragged(null);
+          setDrop(null);
+        }}
       >
         {renderLevel(null, 0)}
       </ul>
@@ -908,7 +1057,7 @@ interface RowProps {
   onDragStart: () => void;
   onDragOverZone: (zone: DropZone) => boolean;
   onDragLeave: () => void;
-  onDrop: (zone: DropZone) => void;
+  onDrop: (zone: DropZone) => boolean;
   // a page at the top of a section's tree can be taken out of the section, back to Pages
   onRemove?: () => void;
   removeLabel?: string;
@@ -937,6 +1086,8 @@ const TreeRow = memo(function TreeRow(props: RowProps) {
       draggable={!renaming}
       onClick={() => {
         if (renaming) return;
+        // a folder only opens and closes, it has nothing of its own to show
+        if (page.kind === 'folder') return props.onToggle(page.id);
         openPage(page.id);
         setUi({ mobileSidebar: false });
       }}
@@ -963,8 +1114,7 @@ const TreeRow = memo(function TreeRow(props: RowProps) {
       }}
       onDragLeave={props.onDragLeave}
       onDrop={(event) => {
-        event.preventDefault();
-        props.onDrop(zoneFor(event));
+        if (props.onDrop(zoneFor(event))) event.preventDefault();
       }}
     >
       <button
@@ -980,7 +1130,7 @@ const TreeRow = memo(function TreeRow(props: RowProps) {
         <ChevronRight size={14} strokeWidth={2} className={isOpen ? 'is-open' : ''} />
       </button>
       <span className="tree-icon">
-        <PageIcon page={page} />
+        <PageIcon page={page} open={isOpen} />
       </span>
       {renaming ? <RenameInput page={page} /> : <span className="tree-title">{displayTitle(page)}</span>}
       {!renaming && (

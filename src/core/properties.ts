@@ -1,5 +1,10 @@
 // pages keep their frontmatter when they join or leave a database: values become columns and back again
-import { newView } from './database';
+import { chartWithout } from './charts';
+import { contactType } from './contact';
+import { readDateText } from './dates';
+import { looksLikePlaces } from './place';
+import { colorRulesWithout, newView } from './database';
+import { isSourceOf } from './model';
 import type { DatabaseDef, PageId, PageMeta, PropDef, PropType, PropValue } from './model';
 import { childrenOf } from './tree';
 import { findKey } from './vault/frontmatter';
@@ -7,7 +12,6 @@ import { reservedPropertyName, takeProperties, writeProperty } from './vault/pag
 
 // obsidian's own settings for a note, never useful as a column
 const NOT_COLUMNS = new Set(['aliases', 'cssclasses', 'cssclass', 'position']);
-const DATE = /^\d{4}-\d{2}-\d{2}(?:[T ][\d:.]+(?:Z|[+-]\d{2}:?\d{2})?)?$/;
 const LINK = /^\[\[[^\]]+\]\]$/;
 
 export interface RowFields {
@@ -34,8 +38,12 @@ export function inferFrontmatterType(values: unknown[]): PropType | null {
   const texts = items.map((item) => String(item).trim()).filter(Boolean);
   if (texts.length && texts.every((text) => LINK.test(text))) return 'relation';
   if (filled.some(Array.isArray)) return 'multiSelect';
-  if (texts.every((text) => DATE.test(text))) return 'date';
+  // a date, a date and time or a range of them
+  if (texts.every((text) => readDateText(text) !== null)) return 'date';
   if (texts.every((text) => /^https?:\/\/\S+$/i.test(text))) return 'url';
+  const contact = contactType(texts);
+  if (contact) return contact;
+  if (looksLikePlaces(texts)) return 'place';
   // a few short values that repeat across pages look like a status or a category
   const distinct = new Set(texts.map((text) => text.toLowerCase()));
   if (
@@ -116,8 +124,8 @@ export function fieldsForMove(
   if (!page || page.parentId === parentId) return null;
   const from = page.parentId ? pages[page.parentId] : undefined;
   const to = parentId ? pages[parentId] : undefined;
-  const fromDb = from?.kind === 'database' ? from.database : null;
-  const toDb = to?.kind === 'database' ? to.database : null;
+  const fromDb = from?.kind === 'database' && !isSourceOf(from.database, id) ? from.database : null;
+  const toDb = to?.kind === 'database' && !isSourceOf(to.database, id) ? to.database : null;
   if (!fromDb && !toDb) return null;
   const released = { id, properties: {}, extra: fromDb ? releaseRow(page, fromDb) : { ...page.extra } };
   if (!toDb) return { fields: released, database: null };
@@ -144,7 +152,7 @@ export function databaseFromSubpages(
   const adopted = keys.length ? adoptRows(empty, rows, newId, keys) : adoptRows(fallback(), rows, newId);
   const database = adopted.database;
   database.views = [newView('table', database, newId)];
-  if (database.properties.some((prop) => prop.type === 'select'))
+  if (database.properties.some((prop) => prop.type === 'select' || prop.type === 'status'))
     database.views.push(newView('board', database, newId));
   if (database.properties.some((prop) => prop.type === 'date'))
     database.views.push(newView('calendar', database, newId));
@@ -153,4 +161,24 @@ export function databaseFromSubpages(
 
 function adoptedOptions(before: DatabaseDef, after: DatabaseDef): boolean {
   return after.properties.some((prop, i) => prop.options.length !== before.properties[i]?.options.length);
+}
+
+// the database with a property deleted, everywhere its views name it. what else the database has stays
+export function withoutProperty({ layout, ...database }: DatabaseDef, propId: string): DatabaseDef {
+  const places = Object.entries(layout ?? {}).filter(([id]) => id !== propId);
+  return {
+    ...database,
+    ...(places.length ? { layout: Object.fromEntries(places) } : {}),
+    properties: database.properties.filter((prop) => prop.id !== propId),
+    views: database.views.map((view) => ({
+      ...view,
+      filters: view.filters.filter((rule) => rule.prop !== propId),
+      sorts: view.sorts.filter((sort) => sort.prop !== propId),
+      hidden: view.hidden.filter((id) => id !== propId),
+      groupBy: view.groupBy === propId ? null : view.groupBy,
+      dateProp: view.dateProp === propId ? null : view.dateProp,
+      colorRules: colorRulesWithout(view.colorRules, propId),
+      ...(view.chart ? { chart: chartWithout(view.chart, propId) } : {}),
+    })),
+  };
 }

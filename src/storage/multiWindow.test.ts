@@ -218,6 +218,21 @@ describe('multi-window session host and mirror', () => {
     await primary.close();
   });
 
+  it('routes archive imports to the main window with the selected parent', async () => {
+    const primary = await setupPrimary();
+    const bus = createBus();
+    const onImport = vi.fn();
+    const stop = startWindowHost(primary, bus.makeTransport('main', 'primary'), {
+      commitEditors: () => {},
+      onImport,
+    });
+    const other = bus.makeTransport('window-1', 'secondary');
+    for (const parent of ['p1', 'missing', null]) await other.emit('main', 'window:import', parent);
+    expect(onImport.mock.calls).toEqual([['p1'], [null]]);
+    stop();
+    await primary.close();
+  });
+
   it('relays binary files and runs post-effects outside pendingOrigin', async () => {
     const primary = await setupPrimary();
     const bus = createBus();

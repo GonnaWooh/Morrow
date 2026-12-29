@@ -9,10 +9,13 @@ import { closeConfirm, closeDialog, useUi } from '../ui';
 import type { Confirm } from '../ui';
 import { run, useWorkspace } from '../workspace';
 import { CaptureDialog } from './CaptureDialog';
+import { CsvDialog } from './database/CsvDialog';
 import { EmojiPicker } from './EmojiPicker';
 import { EncryptDialog } from './EncryptDialog';
 import { HistoryDialog } from './HistoryDialog';
+import { ImportDialog } from './ImportDialog';
 import { MathDialog } from './MathDialog';
+import { NewVaultDialog } from './NewVaultDialog';
 import { Dialog } from './primitives';
 import { SettingsDialog } from './Settings';
 import { useTranslation } from '../i18n';
@@ -36,26 +39,39 @@ function PageIconPicker({ pageId }: { pageId: PageId }) {
 }
 
 export function Dialogs() {
-  const { dialog, confirm } = useUi();
+  const { dialog, confirm, importing } = useUi();
   return (
     <>
       {dialog && <OpenDialog dialog={dialog} />}
       {confirm && <ConfirmDialog confirm={confirm} />}
+      {importing && <ImportDialog job={importing} />}
     </>
   );
 }
 
 function ConfirmDialog({ confirm }: { confirm: Confirm }) {
   const { t } = useTranslation();
+  const cancel = () => {
+    closeConfirm();
+    confirm.onCancel?.();
+  };
   return (
     <Dialog
       title={confirm.title}
       size="small"
-      onClose={closeConfirm}
+      onClose={cancel}
       footer={
         <>
-          <button type="button" className="button" onClick={closeConfirm}>
-            {t('common.cancel')}
+          <button
+            type="button"
+            className="button"
+            onClick={() => {
+              if (!confirm.other) return cancel();
+              closeConfirm();
+              confirm.other.run();
+            }}
+          >
+            {confirm.other?.label ?? t('common.cancel')}
           </button>
           <button
             type="button"
@@ -84,6 +100,8 @@ function OpenDialog({ dialog }: { dialog: NonNullable<ReturnType<typeof useUi>['
       return <ShortcutsDialog />;
     case 'welcome':
       return <WelcomeDialog />;
+    case 'newVault':
+      return <NewVaultDialog onClose={closeDialog} />;
     case 'move':
       return <MoveDialog pageId={dialog.pageId} />;
     case 'history':
@@ -121,6 +139,15 @@ function OpenDialog({ dialog }: { dialog: NonNullable<ReturnType<typeof useUi>['
       return <CaptureDialog />;
     case 'sessionManager':
       return <SessionManagerModal />;
+    case 'csv':
+      return (
+        <CsvDialog
+          fileName={dialog.fileName}
+          lines={dialog.lines}
+          dropped={dialog.dropped}
+          into={dialog.into}
+        />
+      );
   }
 }
 
@@ -129,6 +156,7 @@ function ShortcutsDialog() {
   const editing: Array<[string, string]> = [
     [t('dialogs.keyFormatting'), 'Mod+B  Mod+I  Mod+U'],
     [t('dialogs.keyStrike'), 'Mod+Shift+S'],
+    [t('editor.comments.add'), 'Mod+Shift+M'],
     [t('editor.code'), 'Mod+E'],
     [t('dialogs.keyLink'), 'Mod+K'],
     [t('dialogs.keyHeadings'), 'Mod+Alt+1  2  3'],

@@ -1,9 +1,20 @@
 // stores the workspace as a folder of markdown files, one file per page with metadata in frontmatter
 import { canvasDoc, canvasFromDoc, readCanvas, writeCanvas } from '../core/canvas';
 import { decryptPage, encryptPage, isEncryptedText, newPageKey } from '../core/crypto';
+import { fileIdsInProperties, withFilesAt } from '../core/database';
 import type { PageKey } from '../core/crypto';
-import { fileIdsInDoc, linkedFileIds, isDocEmpty, isRecord, validateDoc, walk } from '../core/doc';
+import {
+  fileIdsInDoc,
+  linkedFileIds,
+  isDocEmpty,
+  isRecord,
+  validateDoc,
+  walk,
+  walkWithComments,
+} from '../core/doc';
+import { commentOf } from '../core/comments';
 import { snapshotsToPrune } from '../core/history';
+import { picturePage } from '../core/links';
 import { parseWikiLink } from '../core/markdown/parse';
 import { docToMarkdown } from '../core/markdown/serialize';
 import { markdownToDoc } from '../core/markdown/parse';
@@ -21,7 +32,7 @@ import type {
 import { errorMessage, fail, ok } from '../core/result';
 import type { Result } from '../core/result';
 import { childrenOf } from '../core/tree';
-import { linkTargets, placePages } from '../core/vault/layout';
+import { desiredName, linkTargets, placePages } from '../core/vault/layout';
 import type { Placement } from '../core/vault/layout';
 import { loadVault, makeResolver, MAX_PAGE_BYTES, parseOptions, resolveFile } from '../core/vault/load';
 import type { LoadedVault, RegistryEntry, Resolver } from '../core/vault/load';
@@ -36,7 +47,6 @@ import {
 import type { PageSource } from '../core/vault/pageFile';
 import { splitFrontmatter } from '../core/vault/frontmatter';
 import {
-  pathKey,
   ATTACHMENTS_DIR,
   basename,
   dirname,
@@ -48,6 +58,7 @@ import {
   isPageFile,
   joinPath,
   MORROW_DIR,
+  pathKey,
   relativePath,
   safeFileName,
   stripExtension,
@@ -56,7 +67,14 @@ import {
 import { movedPath, planMoves, replayRename, withFolderMove } from '../core/vault/plan';
 import type { FolderMoves, VaultOp, VaultOpResult } from '../core/vault/plan';
 import type { LoadedWorkspace } from '../core/migrations';
-import type { ExternalPatch, FilePlace, StoredFile, WorkspaceRepository, WriteBatch } from './repository';
+import type {
+  ExternalPatch,
+  FilePlace,
+  NewFile,
+  StoredFile,
+  WorkspaceRepository,
+  WriteBatch,
+} from './repository';
 import type { VaultBridge, VaultChange } from './vaultBridge';
 
 export const REGISTRY_PATH = `${MORROW_DIR}/workspace.json`;
@@ -75,6 +93,8 @@ const WIKI_LINK = /(!?)\[\[([^[\]\n]{0,400}?)\]\]/g;
 export class VaultRepository implements WorkspaceRepository {
   private layout = new Map<PageId, Placement>();
   private folderOnly = new Set<PageId>();
+  // the ones among them that are folders and nothing else, rather than a page not written yet
+  private folders = new Set<PageId>();
   private sources = new Map<PageId, PageSource>();
   // what each page file holds on disk, as far as morrow knows
   private texts = new Map<PageId, string>();
@@ -110,6 +130,8 @@ export class VaultRepository implements WorkspaceRepository {
   private stopWatching: (() => void) | null = null;
   private currentState: () => WorkspaceState | null = () => null;
   private lastState: WorkspaceState | null = null;
+  // the properties each database's rows were last written with, see rowsShape
+  private rowShapes = new Map<PageId, string>();
 
   constructor(
     private readonly bridge: VaultBridge,
@@ -170,6 +192,7 @@ export class VaultRepository implements WorkspaceRepository {
   private adopt(loaded: LoadedVault): void {
     this.layout = loaded.layout;
     this.folderOnly = loaded.folderOnly;
+    this.folders = new Set(loaded.pages.filter((page) => page.kind === 'folder').map((page) => page.id));
     this.sources = loaded.sources;
     this.texts = loaded.texts;
     this.reserved = loaded.reserved;
@@ -210,9 +233,17 @@ export class VaultRepository implements WorkspaceRepository {
     const metaChanged = new Set(batch.pages.map((page) => page.id));
     const removed = new Set(batch.removed.filter((id) => !state.pages[id]));
 
-    // a folder that gains content or properties gets a note of its own
-    for (const id of [...docChanged, ...metaChanged]) {
-      if (this.folderOnly.has(id) && this.wantsFile(state, id)) this.folderOnly.delete(id);
+    // a folder that gains content or properties, or is made a page, gets a note of its own
+    const wasFolder = new Set(this.folders);
+    for (const id of new Set([...docChanged, ...metaChanged])) {
+      if (state.pages[id]?.kind === 'folder') {
+        this.folderOnly.add(id);
+        this.folders.add(id);
+      } else {
+        if (this.folderOnly.has(id) && (wasFolder.has(id) || this.wantsFile(state, id)))
+          this.folderOnly.delete(id);
+        this.folders.delete(id);
+      }
     }
 
     // editing a note changes updatedAt but neither its placement nor its registry entry
@@ -234,11 +265,17 @@ export class VaultRepository implements WorkspaceRepository {
           )
         );
       });
-    const previous = removed.size
-      ? new Map([...this.layout].filter(([id]) => !removed.has(id)))
-      : this.layout;
+    const previous = contentOnly ? this.layout : new Map([...this.layout].filter(([id]) => !removed.has(id)));
     const next = contentOnly ? previous : placePages(state, previous, this.folderOnly, this.reserved);
     const ops: VaultOp[] = [];
+
+    // an empty page made a folder leaves its note behind
+    for (const [id, placement] of next) {
+      const before = previous.get(id);
+      if (placement.file !== null || !before?.file) continue;
+      ops.push({ op: 'remove', path: before.file });
+      previous.set(id, { ...before, file: null });
+    }
 
     for (const id of removed) {
       const before = this.layout.get(id);
@@ -250,7 +287,12 @@ export class VaultRepository implements WorkspaceRepository {
         this.history.delete(id);
       }
     }
-    if (!contentOnly) ops.push(...planMoves(previous, next));
+    if (!contentOnly) {
+      ops.push(...planMoves(previous, next));
+      for (const [id, placement] of next)
+        if (placement.file === null && this.layout.get(id)?.file !== null)
+          ops.push({ op: 'mkdir', path: placement.folder });
+    }
     // a folder renamed with its page takes the pictures and files inside with it, such as a folder of
     // attachments beside its notes. links to them are written to where they will be after this save
     let planned = this.fileMoves;
@@ -285,13 +327,21 @@ export class VaultRepository implements WorkspaceRepository {
       }
     }
     for (const id of metaChanged) {
-      if (!contentOnly && state.pages[id]?.kind === 'database')
+      if (
+        !contentOnly &&
+        state.pages[id]?.kind === 'database' &&
+        this.rowShapes.get(id) !== rowsShape(state.pages[id])
+      )
         for (const child of childrenOf(state.pages, id, true)) candidates.add(child.id);
     }
     // pages anywhere that show a file which moves in this save are written again with its new place
     if (planned !== this.fileMoves)
       for (const [id, page] of Object.entries(state.pages)) {
-        const refs = fileRefsOf(state.docs[id], page.cover, page.kind === 'canvas');
+        const parent = page.parentId ? state.pages[page.parentId] : undefined;
+        const refs = [
+          ...fileRefsOf(state.docs[id], page.cover, page.kind === 'canvas'),
+          ...fileIdsInProperties(page.properties, parent?.kind === 'database' ? parent.database : null),
+        ];
         if (refs.some((fileId) => fileAt(fileId) !== fileWas(fileId))) candidates.add(id);
       }
 
@@ -384,6 +434,12 @@ export class VaultRepository implements WorkspaceRepository {
     this.lastState = state;
     this.registryText = workspace;
     this.recentText = recent;
+    for (const id of this.folders) {
+      if (state.pages[id]) this.folderOnly.add(id);
+      else this.folders.delete(id);
+    }
+    for (const id of metaChanged)
+      if (state.pages[id]?.kind === 'database') this.rowShapes.set(id, rowsShape(state.pages[id]));
     this.registryDirty = false;
   }
 
@@ -430,15 +486,23 @@ export class VaultRepository implements WorkspaceRepository {
     // Media paths are relative. A wiki link can also include the vault folder name, so
     // check for folder renames even if the note and file move together.
     const dirBefore = before?.file ? dirname(before.file) : dir;
-    if (
-      source &&
-      source.body !== null &&
-      (edited ||
-        fileIdsInDoc(doc).some(
-          (id) => relativePath(dirBefore, fileWas(id)) !== relativePath(dir, fileAt(id)),
-        ) ||
-        linkedFileIds(doc).some((id) => dir !== dirBefore || fileWas(id) !== fileAt(id)))
-    ) {
+    const linksChange =
+      fileIdsInDoc(doc).some(
+        (fileId) => relativePath(dirBefore, fileWas(fileId)) !== relativePath(dir, fileAt(fileId)),
+      ) || linkedFileIds(doc).some((id) => dir !== dirBefore || fileWas(id) !== fileAt(id));
+    // the link of a picture and one inside a comment are not the [[links]] that are changed in the text below
+    let hiddenLinkMoves = false;
+    if (retargeted.size > 0)
+      walk(doc, (node) => {
+        const linked = picturePage(node);
+        if (linked && retargeted.has(linked)) hiddenLinkMoves = true;
+        for (const mark of node.marks ?? []) {
+          const comment = commentOf(mark);
+          if (comment && linksTo({ type: 'doc', content: comment.body }, retargeted)) hiddenLinkMoves = true;
+        }
+        return !hiddenLinkMoves;
+      });
+    if (source && source.body !== null && (edited || linksChange || hiddenLinkMoves)) {
       source = { ...source, body: null };
       this.sources.set(id, source);
     }
@@ -467,11 +531,13 @@ export class VaultRepository implements WorkspaceRepository {
       });
     }
     const parent = page.parentId ? state.pages[page.parentId] : undefined;
+    const database = parent?.kind === 'database' ? parent.database : null;
     const cover = page.cover && !page.cover.startsWith('gradient-') ? fileAt(page.cover) : page.cover;
+    // the files of a row's files properties are written where they are now, like its cover
     const managed = managedFrontmatter(
-      cover === page.cover ? page : { ...page, cover },
+      withFilesAt(cover === page.cover ? page : { ...page, cover }, database, fileAt),
       basename(placement.folder),
-      parent?.kind === 'database' ? parent.database : null,
+      database,
     );
     const text = renderPageText(composeFrontmatter(managed, page.extra, source), source, body);
     // the next save starts from what this one wrote, so keys added in morrow keep their spelling and order
@@ -798,9 +864,10 @@ export class VaultRepository implements WorkspaceRepository {
     return joinPath(ATTACHMENTS_DIR, safeFileName(basename(placement.folder), 80));
   }
 
-  async putFiles(files: StoredFile[], place?: FilePlace): Promise<FileMeta[]> {
+  async putFiles(files: NewFile[], place?: FilePlace): Promise<FileMeta[]> {
     const folder = this.attachmentFolder(place);
     const metas: FileMeta[] = [];
+    const writing: Promise<void>[] = [];
     for (const file of files) {
       const dot = file.meta.name.lastIndexOf('.');
       const ext =
@@ -816,10 +883,25 @@ export class VaultRepository implements WorkspaceRepository {
       for (let n = 2; this.others.has(path) || (await this.bridge.exists(path)); n++) {
         path = joinPath(folder, `${base} ${n}${ext}`);
       }
-      await this.bridge.createFile(path, file.data);
-      this.others.add(path);
+      if ('write' in file) {
+        // its place is taken before it is written, so that several can be at once
+        this.others.add(path);
+        writing.push(
+          file
+            .write(path)
+            .catch((error: unknown) => {
+              this.others.delete(path);
+              throw error;
+            })
+            .then((written) => void (written || this.others.delete(path))),
+        );
+      } else {
+        await this.bridge.createFile(path, file.data);
+        this.others.add(path);
+      }
       metas.push({ ...file.meta, id: path, name: basename(path) });
     }
+    await Promise.all(writing);
     return metas;
   }
 
@@ -965,6 +1047,11 @@ export class VaultRepository implements WorkspaceRepository {
     const sources = new Map<PageId, PageSource | null>();
     const becameFolders = new Set<PageId>();
     const pageOf = (id: PageId) => pages.get(id) ?? state.pages[id];
+    // a page left with only its folder is one, a row of a database stays a row
+    const asFolder = (page: PageMeta): PageMeta =>
+      page.kind === 'page' && (page.parentId === null || pageOf(page.parentId)?.kind !== 'database')
+        ? { ...page, kind: 'folder', cover: null, tags: [], properties: {}, extra: {} }
+        : page;
 
     // a deletion is only evidence about that exact disk path. a second spelling can be a separate file
     const gone = new Set<PageId>();
@@ -1031,7 +1118,7 @@ export class VaultRepository implements WorkspaceRepository {
           becameFolders.add(id);
           layout.set(id, { file: null, folder: this.layout.get(id)!.folder });
           docs[id] = emptyDoc();
-          pages.set(id, { ...state.pages[id]!, updatedAt: change.mtime || Date.now() });
+          pages.set(id, asFolder({ ...state.pages[id]!, updatedAt: change.mtime || Date.now() }));
           texts.delete(id);
         } else removed.add(id);
       }
@@ -1052,13 +1139,15 @@ export class VaultRepository implements WorkspaceRepository {
       const now = Date.now();
       pages.set(
         id,
-        newPageMeta({
-          id,
-          parentId,
-          title: basename(folder),
-          createdAt: now,
-          order: Number.MAX_SAFE_INTEGER,
-        }),
+        asFolder(
+          newPageMeta({
+            id,
+            parentId,
+            title: basename(folder),
+            createdAt: now,
+            order: Number.MAX_SAFE_INTEGER,
+          }),
+        ),
       );
       docs[id] = emptyDoc();
       layout.set(id, { file: null, folder });
@@ -1139,13 +1228,17 @@ export class VaultRepository implements WorkspaceRepository {
             this.texts.delete(id);
             this.sources.delete(id);
             this.folderOnly.delete(id);
+            this.folders.delete(id);
             this.locked.delete(id);
             continue;
           }
           const placement = layout.get(id);
-          if (placement) this.layout.set(id, placement);
+          const page = pages.get(id);
+          if (placement) this.layout.set(id, page ? { ...placement, wanted: desiredName(page) } : placement);
           if (becameFolders.has(id)) this.folderOnly.add(id);
           else this.folderOnly.delete(id);
+          if (page?.kind === 'folder') this.folders.add(id);
+          else this.folders.delete(id);
           if (texts.has(id)) this.texts.set(id, texts.get(id)!);
           else if (becameFolders.has(id)) this.texts.delete(id);
           const source = sources.get(id);
@@ -1167,11 +1260,11 @@ export class VaultRepository implements WorkspaceRepository {
     for (const path of paths) {
       const name = pathKey(basename(path));
       names.add(name);
-      names.add(encodeURIComponent(name).toLowerCase());
+      names.add(pathKey(encodeURIComponent(name)));
     }
     for (const [id, text] of this.texts) {
       if (!isPageFile(this.layout.get(id)?.file ?? '') || isEncryptedText(text)) continue;
-      const lower = text.normalize().toLowerCase();
+      const lower = pathKey(text);
       for (const name of names)
         if (lower.includes(name)) {
           found.set(id, text);
@@ -1252,13 +1345,21 @@ export class VaultRepository implements WorkspaceRepository {
   }
 }
 
+// what of a database its rows' files show: its properties, by name, but not a unique id's count. a new row
+// only moves that count on, so the other rows are not all rendered again for it
+function rowsShape(page: PageMeta | undefined): string {
+  return JSON.stringify(page?.database?.properties.map(({ nextNumber: _count, ...prop }) => prop) ?? null);
+}
+
 function linksTo(doc: DocNode, ids: Set<PageId>): boolean {
   if (ids.size === 0) return false;
   let found = false;
-  walk(doc, (node) => {
+  walkWithComments(doc, (node) => {
     if (found) return false;
     if (node.type === 'pageLink' && typeof node.attrs?.id === 'string' && ids.has(node.attrs.id))
       found = true;
+    const linked = picturePage(node);
+    if (linked && ids.has(linked)) found = true;
     if (node.type === 'canvas' && Array.isArray(node.attrs?.nodes)) {
       for (const item of node.attrs.nodes as Array<{ type?: string; pageId?: string }>) {
         if (item.type === 'page' && item.pageId && ids.has(item.pageId)) found = true;

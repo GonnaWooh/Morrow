@@ -44,7 +44,7 @@ vi.mock('./platform/desktop', () => ({
   nativeFileUrl: (kind: string, path: string) => `morrow-file://localhost/${kind}/${path}`,
 }));
 
-import { applyStoragePreferences, getPreferences, setPreferences } from './platform/preferences';
+import { openPreferences, getPreferences, setPreferences } from './platform/preferences';
 import { closeTab, getTabs, openTab, resetTabsForTest } from './tabs';
 
 describe('secondary window UI state isolation', () => {
@@ -100,6 +100,7 @@ describe('secondary window UI state isolation', () => {
   });
 
   it('syncs shared preferences via storage event while preserving per-window layout', () => {
+    openPreferences('/A', ['/A', '/B']);
     setPreferences({ theme: 'light', sidebarOpen: false, assistantOpen: false, splitShare: 0.35 });
     const incoming = JSON.stringify({
       ...getPreferences(),
@@ -109,7 +110,13 @@ describe('secondary window UI state isolation', () => {
       assistantOpen: true,
       splitShare: 0.75,
     });
-    applyStoragePreferences(incoming);
+    const change = (key: string) => {
+      localStorage.setItem(key, incoming);
+      window.dispatchEvent(new StorageEvent('storage', { key, newValue: incoming }));
+    };
+    change('morrow.preferences:/B');
+    expect(getPreferences().theme).toBe('light');
+    change('morrow.preferences:/A');
     expect(getPreferences().theme).toBe('dark');
     expect(getPreferences().font).toBe('mono');
     expect(getPreferences().sidebarOpen).toBe(false);

@@ -1,13 +1,16 @@
 import { useMemo, useSyncExternalStore } from 'react';
 import type { PageId } from '../core/model';
-import { activeHash, getTabs, showInMain, showInSide, subscribeTabs, targetPane } from './tabs';
+import { activeHash, closePeek, getTabs, showInMain, showInSide, subscribeTabs } from './tabs';
 import type { PaneId } from './tabs';
 
 export type Route =
   | { name: 'home' }
   // anchor is a heading or ^block id to scroll to once the page opens
   | { name: 'page'; id: PageId; find: string | null; anchor?: string | null }
-  | { name: 'tasks' }
+  // day opens the calendar on that day, event is an event on it from another app's calendar, its calendar's id
+  // and its own, to open as well
+  | { name: 'tasks'; day?: string | null; event?: string | null }
+  | { name: 'notifications' }
   | { name: 'templates' }
   | { name: 'journal' }
   | { name: 'trash' }
@@ -30,7 +33,13 @@ export function parseRoute(hash: string): Route {
     const anchor = params.get('anchor');
     return { name: 'page', id: decodeURIComponent(parts[1]), find: find || null, anchor: anchor || null };
   }
-  if (parts[0] === 'tasks') return { name: 'tasks' };
+  if (parts[0] === 'tasks') {
+    const params = new URLSearchParams(query);
+    const day = params.get('day');
+    if (!day || !/^\d{4}-\d{2}-\d{2}$/.test(day)) return { name: 'tasks' };
+    return { name: 'tasks', day, event: params.get('event') || null };
+  }
+  if (parts[0] === 'notifications') return { name: 'notifications' };
   if (parts[0] === 'templates') return { name: 'templates' };
   if (parts[0] === 'journal') return { name: 'journal' };
   if (parts[0] === 'trash') return { name: 'trash' };
@@ -56,8 +65,14 @@ export function routeHash(route: Route): string {
       const query = params.toString();
       return `#/page/${encodeURIComponent(route.id)}${query ? `?${query}` : ''}`;
     }
-    case 'tasks':
-      return '#/tasks';
+    case 'tasks': {
+      if (!route.day) return '#/tasks';
+      const params = new URLSearchParams({ day: route.day });
+      if (route.event) params.set('event', route.event);
+      return `#/tasks?${params.toString()}`;
+    }
+    case 'notifications':
+      return '#/notifications';
     case 'templates':
       return '#/templates';
     case 'journal':
@@ -85,10 +100,11 @@ export function routeHash(route: Route): string {
   }
 }
 
-// goes to the side of a split tab that was used last, or the one named
+// goes to the side of a split tab that was used last, or the one named. a window open over the page closes
 export function navigate(route: Route, options: { replace?: boolean; pane?: PaneId } = {}): void {
   const hash = routeHash(route);
-  const pane = options.pane ?? targetPane();
+  const pane = options.pane ?? getTabs().pane;
+  closePeek();
   if (pane === 'side' && getTabs().tabs.find((tab) => tab.id === getTabs().active)?.side) {
     showInSide(hash, options.replace);
     return;

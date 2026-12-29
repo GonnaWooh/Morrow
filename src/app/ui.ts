@@ -1,5 +1,6 @@
 import { useSyncExternalStore } from 'react';
 import type { PageId } from '../core/model';
+import type { ImportJob } from './importJob';
 
 export type SettingsSection =
   'general' | 'language' | 'appearance' | 'assistant' | 'sync' | 'vault' | 'plugins' | 'about';
@@ -8,6 +9,7 @@ export type Dialog =
   | { kind: 'settings'; section?: SettingsSection }
   | { kind: 'shortcuts' }
   | { kind: 'welcome' }
+  | { kind: 'newVault' }
   | { kind: 'move'; pageId: PageId }
   | { kind: 'history'; pageId: PageId }
   | { kind: 'icon'; pageId: PageId }
@@ -35,7 +37,23 @@ export type Dialog =
   | { kind: 'encrypt'; pageId: PageId }
   | { kind: 'pair' }
   | { kind: 'capture' }
-  | { kind: 'sessionManager' };
+  | { kind: 'sessionManager' }
+  // map the columns of a csv before its rows join a database, or become a database of their own. dropped is
+  // how many lines were past the most that are read
+  | {
+      kind: 'csv';
+      fileName: string;
+      lines: string[][];
+      dropped: number;
+      into: CsvPlace;
+    };
+
+// where the rows of a csv go: into the page it was imported on, or a page of their own. there is no such page
+// when it was imported from the sidebar
+export interface CsvPlace {
+  pageId: PageId | null;
+  here: boolean;
+}
 
 // a question asked before something that can't be undone. it opens over whatever dialog is showing, such
 // as settings, which is still there once it is answered
@@ -45,6 +63,10 @@ export interface Confirm {
   confirmLabel: string;
   danger?: boolean;
   onConfirm: () => void;
+  // when it is turned down or closed, so whatever waits on the answer hears no too
+  onCancel?: () => void;
+  // another way to go ahead, offered in place of the button that turns it down
+  other?: { label: string; run: () => void };
 }
 
 export interface Toast {
@@ -60,6 +82,8 @@ export interface UiState {
   paletteForSide: boolean;
   dialog: Dialog | null;
   confirm: Confirm | null;
+  // an import that takes long enough to show how far it is
+  importing: ImportJob | null;
   toasts: Toast[];
   mobileSidebar: boolean;
   // the hidden sidebar shown over the page while the pointer is on it
@@ -78,6 +102,7 @@ let state: UiState = {
   paletteForSide: false,
   dialog: null,
   confirm: null,
+  importing: null,
   toasts: [],
   mobileSidebar: false,
   sidebarPeek: false,
@@ -117,7 +142,10 @@ export function closeDialog(): void {
 }
 
 export function confirmAction(options: Confirm): void {
+  // a question put over another one turns that one down, so whatever waits on its answer is not left waiting
+  const previous = state.confirm;
   setUi({ confirm: options, palette: false });
+  if (previous && previous !== options) previous.onCancel?.();
 }
 
 export function closeConfirm(): void {

@@ -7,6 +7,7 @@ import { Decoration, DecorationSet } from '@tiptap/pm/view';
 import Suggestion from '@tiptap/suggestion';
 import { CalendarDays, FileText } from 'lucide-react';
 import { dateKey, parseDateKey } from '../../core/daily';
+import { columnWidth } from '../../core/markdown/serialize';
 import type { DocNode } from '../../core/model';
 import { REPEAT_MARK } from '../../core/repeat';
 import { nextRepeat } from '../../core/tasks';
@@ -36,16 +37,10 @@ export const Columns = Node.create({
     return [{ tag: 'div[data-columns]' }];
   },
 
-  renderHTML({ node, HTMLAttributes }) {
-    return [
-      'div',
-      mergeAttributes(HTMLAttributes, {
-        'data-columns': '',
-        class: 'columns',
-        style: `--columns: ${node.childCount}`,
-      }),
-      0,
-    ];
+  // the columns share the row through css alone. a count written on the row went stale, prosemirror keeps
+  // the row's element when a column is taken away
+  renderHTML({ HTMLAttributes }) {
+    return ['div', mergeAttributes(HTMLAttributes, { 'data-columns': '', class: 'columns' }), 0];
   },
 
   addCommands() {
@@ -88,6 +83,21 @@ export const Column = Node.create({
   name: 'column',
   content: 'block+',
   isolating: true,
+
+  // the column's share of the row, 1 or none being an even share. kept on each column rather than on the
+  // row, prosemirror draws a column again when its own attributes change but keeps the row's element
+  addAttributes() {
+    return {
+      width: {
+        default: null,
+        parseHTML: (element) => columnWidth(element.getAttribute('data-width')),
+        renderHTML: (attributes) => {
+          const width = columnWidth(attributes.width);
+          return width === null ? {} : { 'data-width': String(width), style: `--column-width: ${width}` };
+        },
+      },
+    };
+  },
 
   parseHTML() {
     return [{ tag: 'div[data-column]' }];
@@ -333,7 +343,11 @@ const describeMention = (date: string, time: unknown) =>
 // a date as it reads in a page, with the day it runs to and a mark when it repeats
 function describeRange(node: PMNode): string {
   const start = describeMention(String(node.attrs.date), node.attrs.time);
-  const end = node.attrs.end ? ` → ${describeMention(String(node.attrs.end), node.attrs.endTime)}` : '';
+  const { date, end: last, endTime } = node.attrs;
+  // one that ends the day it starts names the day once
+  const end = !last
+    ? ''
+    : ` → ${last === date && endTime ? describeTime(String(endTime)) : describeMention(String(last), endTime)}`;
   return `${start}${end}${node.attrs.repeat ? ` ${REPEAT_MARK}` : ''}`;
 }
 

@@ -1,4 +1,6 @@
 import type { Automation } from './automations';
+import type { DateStyle, TimeStyle } from './dates';
+import type { ButtonDef } from './buttons';
 // workspace data model, plain json shared by storage, search, export and the editor
 
 // bump when the persisted shape changes and add a migration in migrations.ts
@@ -16,8 +18,16 @@ export const MAX_TREE_DEPTH = 256;
 export type PageId = string;
 
 // journal holds daily notes, templates holds reusable pages, databases and canvases have their own views
-export type PageKind = 'page' | 'journal' | 'templates' | 'database' | 'canvas';
-export const PAGE_KINDS: readonly PageKind[] = ['page', 'journal', 'templates', 'database', 'canvas'];
+// a folder is only a place for pages, a folder in the vault with no note of its own
+export type PageKind = 'page' | 'journal' | 'templates' | 'database' | 'canvas' | 'folder';
+export const PAGE_KINDS: readonly PageKind[] = [
+  'page',
+  'journal',
+  'templates',
+  'database',
+  'canvas',
+  'folder',
+];
 
 export type PropType =
   | 'text'
@@ -29,19 +39,92 @@ export type PropType =
   | 'url'
   | 'files'
   | 'relation'
-  | 'formula';
+  | 'formula'
+  | 'status'
+  | 'uniqueId'
+  | 'email'
+  | 'phone'
+  | 'place'
+  | 'createdTime'
+  | 'editedTime'
+  | 'rollup'
+  | 'button';
 export const PROP_TYPES: readonly PropType[] = [
   'text',
   'number',
   'select',
   'multiSelect',
+  'status',
   'date',
   'checkbox',
   'url',
+  'email',
+  'phone',
+  'place',
   'files',
   'relation',
+  'rollup',
   'formula',
+  'uniqueId',
+  'createdTime',
+  'editedTime',
+  'button',
 ];
+// properties whose value is worked out from the row or its database rather than kept in the row's file
+export const COMPUTED_TYPES: ReadonlySet<PropType> = new Set<PropType>([
+  'formula',
+  'rollup',
+  'button',
+  'createdTime',
+  'editedTime',
+]);
+// properties whose values morrow gives itself, so nobody types one in a form, a bulk edit or an automation
+export function isAutomatic(type: PropType): boolean {
+  return COMPUTED_TYPES.has(type) || type === 'uniqueId';
+}
+// a database merged into another is kept inside it for its views to show, it is not one of the other's rows
+export function isSourceOf(database: DatabaseDef | null | undefined, id: PageId): boolean {
+  return database?.views?.some((view) => view.source === id) === true;
+}
+// the times every row has without being given them, when it was made and when it last changed
+export function isRowTime(type: PropType | undefined): boolean {
+  return type === 'createdTime' || type === 'editedTime';
+}
+// what a rollup works out from the values of a property of the pages a relation links to, as in notion: the
+// values themselves, how many there are, and for numbers and dates a sum, a middle or the span of them
+export const ROLLUP_CALCS = [
+  'showOriginal',
+  'showUnique',
+  'countAll',
+  'countValues',
+  'countUnique',
+  'countEmpty',
+  'countNotEmpty',
+  'percentEmpty',
+  'percentNotEmpty',
+  'checked',
+  'unchecked',
+  'percentChecked',
+  'percentUnchecked',
+  'sum',
+  'average',
+  'median',
+  'min',
+  'max',
+  'range',
+  'earliest',
+  'latest',
+  'dateRange',
+] as const;
+export type RollupCalc = (typeof ROLLUP_CALCS)[number];
+
+export interface RollupDef {
+  // the relation property of this database whose pages are rolled up, by id
+  relation: string;
+  // a property of the linked pages' database by id, or title for their names
+  property: string;
+  calc: RollupCalc;
+}
 export const COLORS = [
   'gray',
   'brown',
@@ -61,10 +144,35 @@ export type ColorName = (typeof COLORS)[number];
 // so a tag or an option keeps the colour it had before they came
 export const AUTO_COLORS: readonly ColorName[] = COLORS.slice(0, 9);
 
+// how a number reads: as typed, with its thousands set apart, as a percent of 1, or as money in a currency
+export const NUMBER_FORMATS = [
+  'number',
+  'commas',
+  'percent',
+  'dollar',
+  'real',
+  'euro',
+  'pound',
+  'yen',
+] as const;
+export type NumberFormat = (typeof NUMBER_FORMATS)[number];
+export const MAX_DECIMALS = 8;
+
+// the stages every option of a status property falls into: still to do, in progress and complete
+export const STATUS_GROUPS = ['todo', 'doing', 'done'] as const;
+export type StatusGroup = (typeof STATUS_GROUPS)[number];
+
 export interface SelectOption {
   id: string;
   name: string;
   color: ColorName;
+  // the stage of an option of a status property, other properties' options have none
+  group?: StatusGroup;
+}
+
+// the types whose values are picked from the property's own options
+export function hasOptions(type: PropType): boolean {
+  return type === 'select' || type === 'multiSelect' || type === 'status';
 }
 
 export interface PropDef {
@@ -74,22 +182,80 @@ export interface PropDef {
   options: SelectOption[];
   // the expression a formula property computes, see core/formula
   formula?: string;
-  // a number or formula shown as a progress bar filled to value out of max, 100 when not set
-  display?: 'bar';
+  // a number or formula shown as a bar or a ring filled to value out of max, see progressMax for the default
+  display?: 'bar' | 'ring';
   max?: number;
+  // the colour the bar or ring fills with, the accent colour when not set
+  color?: ColorName;
+  // how a number or a formula's number reads, as typed when not set
+  format?: NumberFormat;
+  // how many places after the decimal point a number keeps when it is shown
+  decimals?: number;
   // a text property shown in full over as many lines as it takes, rather than cut off at the cell's edge
   wrap?: boolean;
   // a relation to the rows of one database, by its id, rather than to any page
   relation?: string;
   // the relation property in that database that points back here, making the two of them one two-way relation
   backProp?: string;
+  // a relation that holds one page at most, a new one taking the place of the old. no limit when not set
+  limit?: 1;
+  // properties of the related rows shown in the cell after each one's name, by id
+  showProps?: string[];
+  // what a rollup property works out, not set until a relation is picked for it
+  rollup?: RollupDef;
+  // what a button property says and the steps a click on it runs, see core/buttons
+  button?: ButtonDef;
   // a formula notifies when a row's value comes to say notifyWhen, or is true when that is empty
   notify?: boolean;
   notifyWhen?: string;
+  // a unique id shows as its prefix, a dash and its number, such as TASK-12, or the number alone without one
+  prefix?: string;
+  // the number the next row of a unique id gets, kept so a deleted row's number is never given out again
+  nextNumber?: number;
+  // how a date property's dates read, see core/dates DATE_STYLES, short when missing. a custom one is written
+  // with datePattern in moment's tokens, such as ddd D MMM
+  dateStyle?: DateStyle;
+  datePattern?: string;
+  // a time of day on twelve or twenty four hours, the computer's own way when missing
+  timeStyle?: TimeStyle;
+  // the time zone a date property's times are in, such as Europe/Lisbon, the one in settings when missing
+  timeZone?: string;
+  // a date property reminds on this computer this many minutes before each row's date
+  remind?: number[];
 }
 
 export type FilterOp =
-  'contains' | 'notContains' | 'is' | 'isNot' | 'empty' | 'notEmpty' | 'gt' | 'lt' | 'checked' | 'unchecked';
+  | 'contains'
+  | 'notContains'
+  | 'is'
+  | 'isNot'
+  | 'empty'
+  | 'notEmpty'
+  | 'gt'
+  | 'lt'
+  // only for days: on or after, on or before, between two of them, and counted from today, see core/dates
+  | 'gte'
+  | 'lte'
+  | 'between'
+  | 'relative'
+  | 'checked'
+  | 'unchecked';
+export const FILTER_OPS: ReadonlySet<FilterOp> = new Set<FilterOp>([
+  'contains',
+  'notContains',
+  'is',
+  'isNot',
+  'empty',
+  'notEmpty',
+  'gt',
+  'lt',
+  'gte',
+  'lte',
+  'between',
+  'relative',
+  'checked',
+  'unchecked',
+]);
 
 export interface FilterRule {
   id: string;
@@ -99,6 +265,17 @@ export interface FilterRule {
   value: PropValue;
 }
 
+// colours a row, or one of its cells, while it matches every condition, or any one of them when match is any.
+// the first rule that matches a row or a cell gives it its colour
+export interface ColorRule {
+  id: string;
+  color: ColorName;
+  // the column whose cells it colours, a property id or title, missing for the whole row
+  cell?: string;
+  match: 'all' | 'any';
+  conditions: FilterRule[];
+}
+
 export interface SortRule {
   // a property id, or title, created or updated
   prop: string;
@@ -106,7 +283,7 @@ export interface SortRule {
 }
 
 export type ViewType =
-  'table' | 'board' | 'calendar' | 'list' | 'gallery' | 'dashboard' | 'timeline' | 'form';
+  'table' | 'board' | 'calendar' | 'list' | 'gallery' | 'dashboard' | 'timeline' | 'form' | 'chart';
 
 // a tile of a dashboard view: a number worked out from the rows, or a chart of them by a property
 export type WidgetKind = 'count' | 'sum' | 'average' | 'min' | 'max' | 'bar' | 'hbar' | 'donut' | 'line';
@@ -128,6 +305,7 @@ export const VIEW_TYPES: readonly ViewType[] = [
   'dashboard',
   'timeline',
   'form',
+  'chart',
 ];
 export const WIDGET_KINDS: readonly WidgetKind[] = [
   'count',
@@ -141,9 +319,61 @@ export const WIDGET_KINDS: readonly WidgetKind[] = [
   'line',
 ];
 
-// what the foot of a table's column can work out, see core/database columnTotal
-export const TOTALS = ['count', 'filled', 'empty', 'sum', 'average', 'min', 'max'] as const;
+// what the foot of a table's column or the head of a group can work out, see core/database aggregate
+export const TOTALS = [
+  'count',
+  'filled',
+  'empty',
+  'percentFilled',
+  'percentEmpty',
+  'sum',
+  'average',
+  'median',
+  'min',
+  'max',
+  'range',
+  'complete',
+  'percentComplete',
+] as const;
 export type Total = (typeof TOTALS)[number];
+
+// what the head of each group of a view works out over its rows: how many there are when missing, none
+// shows nothing. prop is the property it works out over, a property id or title, not needed for a count
+export interface GroupCalc {
+  total: Total | 'none';
+  prop?: string;
+}
+
+// a chart view's chart: bars up or across, a line or a donut, see core/charts
+export const CHART_KINDS = ['bar', 'hbar', 'line', 'donut'] as const;
+export type ChartKind = (typeof CHART_KINDS)[number];
+// how a chart over a date puts its rows together
+export const DATE_UNITS = ['day', 'week', 'month', 'year'] as const;
+export type DateUnit = (typeof DATE_UNITS)[number];
+// auto takes the colours of a select's options, colourful goes round every colour, colourless is grey and a
+// colour gives every bar or line a shade of that one
+export const CHART_PALETTES = ['auto', 'colorful', 'colorless', ...COLORS] as const;
+export type ChartPalette = (typeof CHART_PALETTES)[number];
+
+export interface ChartDef {
+  kind: ChartKind;
+  // what each bar, point or slice stands for: a property id, title, created or updated, null until picked
+  x: string | null;
+  // what is worked out over the rows of each, a count of them or a total over yProp
+  y: Total;
+  yProp?: string;
+  // a select, multi-select or checkbox that splits each bar or point into one for each of its values
+  series?: string;
+  // how dates on the x axis are put together, by month when missing
+  dateUnit?: DateUnit;
+  // bars in order of their value, highest or lowest first, missing keeps the order of the x axis
+  sort?: 'high' | 'low';
+  palette?: ChartPalette;
+  // series on top of each other in one bar rather than side by side
+  stacked?: boolean;
+  // leaves out the bars and slices that come to nothing
+  omitEmpty?: boolean;
+}
 
 export interface ViewDef {
   id: string;
@@ -156,6 +386,9 @@ export interface ViewDef {
   subGroupBy?: string | null;
   // made for a linked view in another page, shown there alone and not among the database's own tabs
   linked?: boolean;
+  // shows the rows of another database, by its page's id, through one of that database's own views
+  source?: PageId;
+  sourceView?: string;
   dateProp: string | null;
   // where a timeline's bars end, a second date, missing for bars one day long
   endProp?: string | null;
@@ -170,6 +403,8 @@ export interface ViewDef {
   hiddenGroups?: string[];
   collapsedGroups?: string[];
   hideEmptyGroups?: boolean;
+  // how far each group of numbers goes, 0 for a group for every number, missing to work it out from the rows
+  groupStep?: number;
   // what each column of a table works out at its foot, by property id, see core/database TOTALS
   totals?: Record<string, string>;
   // how many rows the view shows before more are asked for, 0 for all, missing for the default
@@ -180,7 +415,24 @@ export interface ViewDef {
   frozenRows?: number;
   // the tiles of a dashboard view, in order
   widgets?: Widget[];
+  // whether long values show over as many lines as they need, missing for the layout's own way, see
+  // core/database wrapsValues
+  wrap?: boolean;
+  // what the head of each group works out, see core/database groupSummary
+  groupCalc?: GroupCalc;
+  // the colours rows, or single cells of them, take when they match conditions, see core/database rowTint
+  colorRules?: ColorRule[];
+  // what a chart view draws, see core/charts
+  chart?: ChartDef;
 }
+
+// where a row opens when it is clicked: beside its database, or in a window over it
+export const OPEN_ROWS_IN = ['side', 'center'] as const;
+export type OpenRowsIn = (typeof OPEN_ROWS_IN)[number];
+
+// a property on a row's page: right under the title, beside the text, only with a value, or folded away
+export const ROW_PLACES = ['top', 'side', 'filled', 'hidden'] as const;
+export type RowPlace = (typeof ROW_PLACES)[number];
 
 export interface DatabaseDef {
   properties: PropDef[];
@@ -189,11 +441,46 @@ export interface DatabaseDef {
   automations?: Automation[];
   // warns when a row is given a name another row of the database already has
   uniqueNames?: boolean;
+  // in the database's place, as any other page, when missing
+  openIn?: OpenRowsIn;
   // what the rows' names are called in its header, Name when missing
   titleName?: string;
+  // the template a new row starts from, one of the templates for this database
+  defaultTemplate?: PageId;
+  // a few words under the title saying what the database is for, kept when they are hidden
+  description?: string;
+  hideDescription?: boolean;
+  // where properties show on a row's page, by property id, the ones missing are in the list under the title
+  layout?: Record<string, RowPlace>;
+  // rows nested under other rows, see core/hierarchy
+  subItems?: SubItemsDef;
+  // rows that wait for others to finish, see core/dependencies
+  dependencies?: DependenciesDef;
 }
 
-// option ids for selects, yyyy mm dd for dates
+// two relation properties of a database to its own rows that point at each other: a row's parent in one and
+// the rows under it in the other
+export interface SubItemsDef {
+  parent: string;
+  children: string;
+}
+
+// how the rows that wait for a row move when its dates move later: only when they would start before it ends,
+// always by as much so the gap between them stays, or never
+export const DATE_SHIFTS = ['overlap', 'keep', 'none'] as const;
+export type DateShift = (typeof DATE_SHIFTS)[number];
+
+// two relation properties of a database to its own rows that point at each other: the rows a row waits for
+// in one and the rows that wait for it in the other
+export interface DependenciesDef {
+  blockedBy: string;
+  blocking: string;
+  // overlap when missing
+  shift?: DateShift;
+}
+
+// option ids for selects, yyyy mm dd for dates with a time and an end after them when they have one, see
+// core/dates
 export type PropValue = string | number | boolean | string[] | null;
 
 export interface PageMeta {
@@ -305,6 +592,7 @@ export const KNOWN_MARK_TYPES = new Set([
   'link',
   'highlight',
   'textColor',
+  'comment',
 ]);
 
 // the colours text and highlights are written with in files, readable by any markdown app that shows html
@@ -411,6 +699,44 @@ const CALLOUT_KIND_TONES: Record<string, CalloutTone> = {
 
 export function calloutTone(kind: string): CalloutTone {
   return CALLOUT_KIND_TONES[kind.toLowerCase()] ?? 'note';
+}
+
+// the emoji each obsidian callout type is shown with
+const KIND_EMOJI: Record<string, string> = {
+  note: '📝',
+  info: 'ℹ️',
+  abstract: '📄',
+  summary: '📄',
+  tldr: '📄',
+  todo: '☑️',
+  tip: '💡',
+  hint: '💡',
+  important: '❗',
+  success: '✅',
+  check: '✅',
+  done: '✅',
+  question: '❓',
+  help: '❓',
+  faq: '❓',
+  warning: '⚠️',
+  caution: '⚠️',
+  attention: '⚠️',
+  failure: '❌',
+  fail: '❌',
+  missing: '❌',
+  danger: '🔥',
+  error: '🛑',
+  bug: '🐞',
+  example: '🧪',
+  quote: '💬',
+  cite: '💬',
+};
+
+// the emoji a callout shows: its own obsidian type's while that still matches the colour, else the colour's
+export function calloutEmoji(kind: string, tone: CalloutTone): string {
+  const own = KIND_EMOJI[kind.toLowerCase()];
+
+  return own && calloutTone(kind) === tone ? own : KIND_EMOJI[tone]!;
 }
 
 export function emptyDoc(): DocNode {
