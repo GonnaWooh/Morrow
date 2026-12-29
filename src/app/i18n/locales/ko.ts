@@ -407,6 +407,10 @@ export const ko: TranslationSchema = {
         '{name}이(가) 이 기기({mine})보다 구버전 Morrow를 사용 중입니다. 양쪽을 같은 버전으로 업데이트해 주세요.',
       notSeenLately: '최근에 연결되지 않음',
       synced: '{time} 동기화됨',
+      fixedAddress: '고정 주소',
+      fixedAddressHelp:
+        '상대 기기의 IPv4 주소를 입력하세요. 필요하면 포트도 함께 입력하세요. 비워 두면 자동으로 기기를 찾습니다.',
+      invalidAddress: '올바른 IPv4 주소를 입력하세요. 포트를 지정할 경우 1부터 65535까지 사용할 수 있습니다.',
       neverSynced: '동기화한 적 없음',
       syncNow: '지금 동기화',
       copyVault: '볼트 복사해 오기',

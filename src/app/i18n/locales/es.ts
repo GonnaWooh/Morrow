@@ -411,6 +411,10 @@ export const es: TranslationSchema = {
         '{name} usa un Morrow más antiguo que este dispositivo ({mine}). Actualiza ambos a la misma versión o puede que no se sincronicen.',
       notSeenLately: 'No visto recientemente',
       synced: 'sincronizado {time}',
+      fixedAddress: 'Dirección fija',
+      fixedAddressHelp:
+        'Escribe la dirección IPv4 del otro dispositivo y el puerto si es necesario. Deja el campo vacío para detectarlo automáticamente.',
+      invalidAddress: 'Escribe una dirección IPv4 válida y, si quieres, un puerto entre 1 y 65535.',
       neverSynced: 'nunca sincronizado',
       syncNow: 'Sincronizar ahora',
       copyVault: 'Copiar su bóveda',
