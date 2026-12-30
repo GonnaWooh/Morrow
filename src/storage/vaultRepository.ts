@@ -518,6 +518,10 @@ export class VaultRepository implements WorkspaceRepository {
     this.saving++;
     try {
       await this.runOps(ops, next);
+    } catch (error) {
+      // planned snapshots may still be in memory when writing history fails
+      this.history.clear();
+      throw error;
     } finally {
       this.saving--;
       if (this.saving === 0 && this.held.length > 0) {
@@ -549,10 +553,20 @@ export class VaultRepository implements WorkspaceRepository {
       if (failedAt === -1) throw new Error('The desktop shell stopped before finishing the save.');
       const failed = results[failedAt]!;
       const op = pending[failedAt]!;
-      if (!failed.ok && failed.code === 'conflict' && op.op === 'write' && op.id) {
-        // the file changed on disk in the meantime, that version is kept in page history before it is replaced
-        if (failed.current !== null) await this.keepDiskVersion(op.id, failed.current);
+      // a new note must never retry over an untracked file, including one skipped for an ambiguous name
+      if (!failed.ok && failed.code === 'conflict' && op.op === 'write' && op.id && op.expect !== null) {
         pending = [{ ...op, expect: failed.current }, ...pending.slice(failedAt + 1)];
+        if (failed.current !== null) {
+          const history = await this.diskVersionOp(op.id, failed.current, this.lastState?.pages[op.id]);
+          if (history?.op === 'write') {
+            // The merged history supersedes the planned snapshot. Write it first so a failure
+            // stops the batch before the external version is replaced.
+            pending = [
+              history,
+              ...pending.filter((item) => item.op !== 'write' || item.path !== history.path),
+            ];
+          }
+        }
         continue;
       }
       this.layout = layout;
@@ -773,26 +787,27 @@ export class VaultRepository implements WorkspaceRepository {
     if (result && !result.ok) throw new Error(result.message);
   }
 
-  private async keepDiskVersion(pageId: PageId, text: string): Promise<void> {
-    // a version of an encrypted page is never kept as plain text
-    if (isEncryptedText(text) || this.lastState?.pages[pageId]?.encrypted) return;
-    const page = this.lastState?.pages[pageId];
+  private async diskVersionOp(
+    pageId: PageId,
+    text: string,
+    page: PageMeta | undefined,
+  ): Promise<VaultOp | null> {
+    // The batch may be changing encryption. Never keep an encrypted page as plain text.
+    if (isEncryptedText(text) || page?.encrypted) return null;
     const doc =
       page?.kind === 'canvas'
         ? safeCanvas(text)
         : page?.kind === 'base'
           ? baseDoc(text)
           : markdownToDoc(readPageText(text).body);
-    if (!doc) return;
-    const snapshot: Snapshot = {
+    if (!doc) return null;
+    return this.historyOp({
       id: this.newId(),
       pageId,
       title: page?.title ?? '',
       doc,
       createdAt: Date.now(),
-    };
-    const op = await this.historyOp(snapshot);
-    if (op) await this.bridge.apply([op]);
+    });
   }
 
   async listSnapshots(pageId: PageId): Promise<Snapshot[]> {
