@@ -1,5 +1,5 @@
+import { describe, expect, it, vi } from 'vitest';
 import { emptyDoc } from '../core/model';
-import { describe, expect, it } from 'vitest';
 import { canvasFromDoc } from '../core/canvas';
 import type { Command } from '../core/commands';
 import type { DocNode, PageId } from '../core/model';
@@ -476,6 +476,36 @@ describe('edits made outside morrow', () => {
     const history = await session.listSnapshots(garden);
     expect(history.some((snapshot) => JSON.stringify(snapshot.doc).includes('Theirs'))).toBe(true);
     await session.close();
+
+    const reopened = await open(vault);
+    const saved = (await reopened.listSnapshots(garden)).map((snapshot) => snapshot.doc);
+    expect(saved).toEqual(expect.arrayContaining([doc('Mine'), doc('Theirs')]));
+    await reopened.close();
+  });
+
+  it('does not overwrite the external edit if its history cannot be saved', async () => {
+    const vault = new MemoryVault({ 'Note.md': 'Original\n' });
+    const session = await open(vault);
+    const id = idOf(session, 'Note');
+    session.execute({ type: 'page.setDoc', id, doc: doc('Mine'), now: 5 });
+    vault.external({ 'Note.md': 'Theirs\n' });
+    // The first write detects the conflict. The next attempt cannot write its recovery copy.
+    const apply = vault.apply.bind(vault);
+    vi.spyOn(vault, 'apply')
+      .mockImplementationOnce(apply)
+      .mockResolvedValueOnce([{ ok: false, code: 'error', message: 'Cannot save history.' }]);
+    expect(await session.flush()).toBe(false);
+    expect(vault.text('Note.md')).toBe('Theirs\n');
+    expect(await session.listSnapshots(id)).toEqual([]);
+
+    expect(await session.flush()).toBe(true);
+    expect(vault.text('Note.md')).toBe('Mine\n');
+    await session.close();
+    const reopened = await open(vault);
+    const saved = (await reopened.listSnapshots(id)).map((snapshot) => snapshot.doc);
+    expect(saved).toHaveLength(2);
+    expect(saved).toEqual(expect.arrayContaining([doc('Mine'), doc('Theirs')]));
+    await reopened.close();
   });
 });
 
@@ -664,6 +694,24 @@ describe('databases and journals in files', () => {
 });
 
 describe('encrypted pages in files', () => {
+  it('keeps an external plaintext edit in history when removing page encryption', async () => {
+    const vault = new MemoryVault({ 'A.md': 'Local\n' });
+    const session = await open(vault);
+    await session.markInitialized();
+    const a = idOf(session, 'A');
+    expect((await session.protectPage(a, 'a test passphrase')).ok).toBe(true);
+    // A writer changed the file before the watcher could report the conflict.
+    vault.files.set('A.md', 'External\n');
+    expect((await session.unprotectPage(a)).ok).toBe(true);
+    await session.close();
+    expect(vault.text('A.md')).toBe('Local\n');
+
+    const reopened = await open(vault);
+    const history = await reopened.listSnapshots(idOf(reopened, 'A'));
+    await reopened.close();
+    expect(history.map((entry) => entry.doc)).toContainEqual(doc('External'));
+  });
+
   it('keeps only ciphertext on disk and opens with the right password', async () => {
     const vault = new MemoryVault({ 'Diary.md': '---\ntags: [private]\n---\nDear diary.\n' });
     const session = await open(vault);
