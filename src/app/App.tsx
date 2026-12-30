@@ -57,11 +57,10 @@ import {
   useTabs,
 } from './tabs';
 import type { PaneId } from './tabs';
+import { scheduleBackups } from './backupTimer';
 import { flushPlaces } from './readingPlace';
 import { switchVault } from './vaults';
 import { getSession, getState, movePropertyHistory, useWorkspace } from './workspace';
-
-const AUTO_BACKUP_MS = 10 * 60 * 1000;
 
 // the assistant is only loaded for people who turned it on
 const AssistantPanel = lazy(() =>
@@ -320,16 +319,14 @@ function useLifecycle() {
         ),
       );
     }
-    const first = desktop ? setTimeout(() => void writeAutoBackup(), 30_000) : null;
-    const timer = desktop ? setInterval(() => void writeAutoBackup(), AUTO_BACKUP_MS) : null;
+    const stopBackups = desktop ? scheduleBackups(document, () => void writeAutoBackup()) : null;
     return () => {
       window.removeEventListener('beforeunload', onBeforeUnload);
       document.removeEventListener('visibilitychange', onVisibility);
       unsubscribe?.();
       stopSync();
       stopUpdates();
-      if (first) clearTimeout(first);
-      if (timer) clearInterval(timer);
+      stopBackups?.();
     };
   }, []);
 }
