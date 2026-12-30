@@ -1,7 +1,7 @@
 // the files kept in a vault: what kind each is, what a page uses, and putting one in the place of another
 import type { Command } from './commands';
 import { fileIdsInProperties, fileList, fileName, findDatabaseOf } from './database';
-import { fileIdsInDoc, isBlankBlock, mapFiles } from './doc';
+import { fileIdsInDoc, linkedFileIds, isBlankBlock, mapFiles } from './doc';
 import type { DocNode, FileId, FileMeta, PageId, WorkspaceState } from './model';
 
 export type FileKind = 'pictures' | 'media' | 'documents';
@@ -55,6 +55,7 @@ export function filesOnPage(state: WorkspaceState, id: PageId): FileId[] {
   const doc = state.docs[id];
   return [
     ...(doc ? fileIdsInDoc(doc) : []),
+    ...(doc ? linkedFileIds(doc) : []),
     ...(page?.cover && !page.cover.startsWith('gradient-') ? [page.cover] : []),
     ...(page ? fileIdsInProperties(page.properties, findDatabaseOf(state, page)?.database) : []),
   ];

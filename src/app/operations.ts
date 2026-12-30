@@ -11,7 +11,7 @@ import {
   findJournal,
   JOURNAL_TITLE,
 } from '../core/daily';
-import { fileIdsInDoc, isBlankBlock, isBlankDoc, remapFileIds } from '../core/doc';
+import { fileIdsInDoc, isBlankBlock, isBlankDoc, linkedFileIds, remapFileIds } from '../core/doc';
 import { parseCsv } from '../core/importer';
 import { canvasDoc, canvasFromDoc, canvasMode, emptyCanvas, underCards, withoutCards } from '../core/canvas';
 import type { CanvasData, CanvasMode } from '../core/canvas';
@@ -798,7 +798,11 @@ async function usedFileIds(): Promise<Set<FileId>> {
   for (const snapshot of await session.allSnapshots()) {
     const page = state.pages[snapshot.pageId];
     const database = page ? findDatabaseOf(state, page)?.database : null;
-    for (const id of [...fileIdsInDoc(snapshot.doc), ...fileIdsInProperties(snapshot.properties, database)])
+    for (const id of [
+      ...fileIdsInDoc(snapshot.doc),
+      ...linkedFileIds(snapshot.doc),
+      ...fileIdsInProperties(snapshot.properties, database),
+    ])
       used.add(session.currentFileId(id));
   }
   return used;
