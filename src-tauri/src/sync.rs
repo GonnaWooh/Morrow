@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 use sha2::Sha256;
 use std::collections::HashMap;
 use std::io::Read;
-use std::net::{SocketAddr, UdpSocket};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -31,6 +31,8 @@ struct Peer {
     secret: String,
     address: Option<String>,
     port: Option<u16>,
+    // kept apart from the address learned from the network
+    fixed_address: Option<SocketAddrV4>,
     last_sync: Option<u64>,
 }
 
@@ -109,6 +111,17 @@ fn config_file() -> std::path::PathBuf {
     paths::data_dir().join("sync.json")
 }
 
+fn fixed_address(text: &str) -> Option<SocketAddrV4> {
+    let addr = text.parse::<SocketAddrV4>().ok().or_else(|| {
+        text.parse::<Ipv4Addr>()
+            .ok()
+            .map(|ip| SocketAddrV4::new(ip, PORT))
+    })?;
+    let ip = addr.ip();
+    (addr.port() != 0 && !ip.is_unspecified() && !ip.is_broadcast() && !ip.is_multicast())
+        .then_some(addr)
+}
+
 fn load_config() -> Config {
     let raw = paths::read_json(&config_file()).unwrap_or(Value::Null);
     let peers = raw["peers"]
@@ -123,6 +136,7 @@ fn load_config() -> Config {
                 secret: peer["secret"].as_str()?.to_string(),
                 address: peer["address"].as_str().map(String::from),
                 port: peer["port"].as_u64().map(|port| port as u16),
+                fixed_address: peer["fixedAddress"].as_str().and_then(fixed_address),
                 last_sync: peer["lastSync"].as_u64(),
             })
         })
@@ -143,7 +157,7 @@ fn load_config() -> Config {
     }
 }
 
-fn save_config(config: &Config) {
+fn save_config(config: &Config) -> bool {
     let peers: Vec<Value> = config
         .peers
         .iter()
@@ -154,6 +168,9 @@ fn save_config(config: &Config) {
             }
             if let Some(port) = peer.port {
                 value["port"] = json!(port);
+            }
+            if let Some(addr) = peer.fixed_address {
+                value["fixedAddress"] = json!(addr);
             }
             if let Some(at) = peer.last_sync {
                 value["lastSync"] = json!(at);
@@ -168,12 +185,13 @@ fn save_config(config: &Config) {
         "peers": peers,
     }))
     .unwrap_or_default();
-    let _ = paths::write_atomic_plain(&config_file(), &body);
+    let written = paths::write_atomic_plain(&config_file(), &body);
     #[cfg(unix)]
-    {
+    if written.is_ok() {
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(config_file(), std::fs::Permissions::from_mode(0o600));
     }
+    written.is_ok()
 }
 
 // ---- encryption: aes-256-gcm with a key only the two paired computers know
@@ -433,6 +451,7 @@ fn pair_request(
         secret: secret.to_string(),
         address,
         port: payload["port"].as_u64().map(|port| port as u16),
+        fixed_address: None,
         last_sync: None,
     };
     state.contact.insert(peer.id.clone(), now);
@@ -655,7 +674,7 @@ pub fn status() -> Value {
                 let seen = state
                     .seen
                     .get(&peer.id)
-                    .filter(|seen| now - seen.at < ONLINE_MS);
+                    .filter(|seen| now.saturating_sub(seen.at) < ONLINE_MS);
                 let recent = state
                     .contact
                     .get(&peer.id)
@@ -665,7 +684,8 @@ pub fn status() -> Value {
                     "name": peer.name,
                     "online": seen.is_some() || recent,
                     // worth trying even when broadcasts do not get through, as long as it was reached before
-                    "reachable": seen.is_some() || peer.address.is_some(),
+                    "reachable": peer.fixed_address.is_some() || seen.is_some() || peer.address.is_some(),
+                    "fixedAddress": peer.fixed_address,
                     // two versions of morrow may not sync, the interface warns when these differ
                     "seen": seen.is_some(),
                     "version": seen.and_then(|seen| seen.version.clone()),
@@ -677,7 +697,7 @@ pub fn status() -> Value {
             .seen
             .iter()
             .filter(|(id, seen)| {
-                seen.pairing_name.is_some() && now - seen.at < ONLINE_MS && !config.peers.iter().any(|peer| &peer.id == *id)
+                seen.pairing_name.is_some() && now.saturating_sub(seen.at) < ONLINE_MS && !config.peers.iter().any(|peer| &peer.id == *id)
             })
             .map(|(id, seen)| json!({ "id": id, "name": seen.pairing_name, "address": seen.address, "port": seen.port, "version": seen.version }))
             .collect();
@@ -886,11 +906,36 @@ async fn pair_inner(target: Value, code: String) -> Result<String, String> {
             secret: secret.clone(),
             address: Some(address.clone()),
             port: Some(port),
+            fixed_address: None,
             last_sync: None,
         });
         save_config(config);
         state.contact.insert(id.clone(), paths::now_ms());
         Ok(other_name)
+    })
+}
+
+pub fn set_fixed_address(id: &str, address: &str) -> Result<bool, String> {
+    let address = match address.trim() {
+        "" => None,
+        text => match fixed_address(text) {
+            Some(addr) => Some(addr),
+            None => return Ok(false),
+        },
+    };
+    with(|state| {
+        let config = state.config.as_mut().expect("loaded");
+        let index = config
+            .peers
+            .iter()
+            .position(|peer| peer.id == id)
+            .ok_or("Unknown peer")?;
+        let previous = std::mem::replace(&mut config.peers[index].fixed_address, address);
+        if !save_config(config) {
+            config.peers[index].fixed_address = previous;
+            return Err("Could not save sync settings".into());
+        }
+        Ok(true)
     })
 }
 
@@ -903,6 +948,27 @@ pub fn forget(id: &str) {
     });
 }
 
+fn endpoint(state: &State, peer: &Peer, now: u64) -> Option<(String, u16)> {
+    if let Some(addr) = peer.fixed_address {
+        return Some((addr.ip().to_string(), addr.port()));
+    }
+    // reply over the authenticated route even if the other device also broadcasts on wifi
+    let recent = state
+        .contact
+        .get(&peer.id)
+        .is_some_and(|at| now.saturating_sub(*at) < ONLINE_MS);
+    if !recent || peer.address.is_none() {
+        if let Some(seen) = state
+            .seen
+            .get(&peer.id)
+            .filter(|seen| now.saturating_sub(seen.at) < ONLINE_MS)
+        {
+            return Some((seen.address.clone(), seen.port));
+        }
+    }
+    Some((peer.address.clone()?, peer.port.unwrap_or(PORT)))
+}
+
 // one encrypted request to a paired computer
 pub async fn request(peer_id: String, mut payload: Value) -> Result<Value, String> {
     let (peer, key, device_id, address, port) = with(|state| {
@@ -913,12 +979,8 @@ pub async fn request(peer_id: String, mut payload: Value) -> Result<Value, Strin
             .find(|peer| peer.id == peer_id)
             .cloned()
             .ok_or("That computer is not paired.")?;
-        let seen = state.seen.get(&peer.id);
-        let address = seen
-            .map(|seen| seen.address.clone())
-            .or_else(|| peer.address.clone())
+        let (address, port) = endpoint(state, &peer, paths::now_ms())
             .ok_or_else(|| format!("{} has not been seen on this network.", peer.name))?;
-        let port = seen.map(|seen| seen.port).or(peer.port).unwrap_or(PORT);
         Ok::<_, String>((
             peer.clone(),
             peer_key(&config.device_id, &peer),
@@ -950,7 +1012,9 @@ pub async fn request(peer_id: String, mut payload: Value) -> Result<Value, Strin
         state.contact.insert(peer.id.clone(), paths::now_ms());
         if let Some(config) = state.config.as_mut() {
             if let Some(stored) = config.peers.iter_mut().find(|item| item.id == peer.id) {
-                if stored.address.as_deref() != Some(address.as_str()) || stored.port != Some(port)
+                if peer.fixed_address.is_none()
+                    && (stored.address.as_deref() != Some(address.as_str())
+                        || stored.port != Some(port))
                 {
                     stored.address = Some(address.clone());
                     stored.port = Some(port);
@@ -980,6 +1044,66 @@ mod tests {
     use super::*;
 
     #[test]
+    fn fixed_addresses_use_the_listening_port_unless_specified() {
+        let addr = fixed_address("100.100.10.2").unwrap();
+        assert_eq!(addr.port(), PORT);
+        assert_eq!(json!(addr).as_str().and_then(fixed_address), Some(addr));
+        for invalid in [
+            "0.0.0.0",
+            "255.255.255.255",
+            "224.0.0.1",
+            "100.100.10.2:0",
+            "100.100.10.2:65536",
+            "1.2.3.4/path",
+            "1.2.3.4@other",
+        ] {
+            assert!(fixed_address(invalid).is_none(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn fixed_route_wins_and_automatic_routing_ignores_old_broadcasts() {
+        let mut state = State::default();
+        let mut peer = Peer {
+            id: "device-bbbb".into(),
+            name: String::new(),
+            secret: String::new(),
+            address: Some("100.100.10.2".into()),
+            port: Some(47612),
+            fixed_address: fixed_address("100.100.10.3:47613"),
+            last_sync: None,
+        };
+        state.seen.insert(
+            peer.id.clone(),
+            Seen {
+                address: "192.168.1.2".into(),
+                port: PORT,
+                at: 100,
+                pairing_name: None,
+                version: None,
+            },
+        );
+        assert_eq!(
+            endpoint(&state, &peer, 101),
+            Some(("100.100.10.3".into(), 47613))
+        );
+        peer.fixed_address = None;
+        assert_eq!(
+            endpoint(&state, &peer, 101),
+            Some(("192.168.1.2".into(), PORT))
+        );
+        assert_eq!(
+            endpoint(&state, &peer, 100 + ONLINE_MS),
+            Some(("100.100.10.2".into(), 47612))
+        );
+        state.contact.insert(peer.id.clone(), 101);
+        assert_eq!(
+            endpoint(&state, &peer, 102),
+            Some(("100.100.10.2".into(), 47612))
+        );
+    }
+
+    #[test]
     fn sealed_messages_open_once() {
         let key = pairing_key("ABCD-EFGH-2345-6723", "device-one");
         let mut state = State::default();
@@ -999,6 +1123,7 @@ mod tests {
             secret: secret.clone(),
             address: None,
             port: None,
+            fixed_address: None,
             last_sync: None,
         };
         let b = Peer {
