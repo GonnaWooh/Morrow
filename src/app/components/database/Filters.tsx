@@ -1,6 +1,16 @@
 // the filters and sorts of a view, in its tools' panels and as buttons under its tabs that switch each on and
 // off without losing it
-import { ArrowDown, ArrowUp, CaseSensitive, ChevronDown, Group, ListFilter, Plus, X } from 'lucide-react';
+import {
+  ArrowDown,
+  ArrowUp,
+  CaseSensitive,
+  ChevronDown,
+  GripVertical,
+  Group,
+  ListFilter,
+  Plus,
+  X,
+} from 'lucide-react';
 import type { LucideIcon } from 'lucide-react';
 import { Fragment, useState } from 'react';
 import type { ReactNode } from 'react';
@@ -106,30 +116,93 @@ export function FilterPanel(shown: Shown) {
 }
 
 export function SortPanel(shown: Shown) {
-  const { view } = shown;
+  const { dbId, database, view } = shown;
+  const [dragging, setDragging] = useState<SortRule | null>(null);
+  const [over, setOver] = useState<number | null>(null);
+  const stop = () => {
+    setDragging(null);
+    setOver(null);
+  };
+  const move = (sort: SortRule, to: number) => {
+    // the same property may appear more than once, including in a disabled rule
+    const from = view.sorts.indexOf(sort);
+    if (from < 0 || from === to || to < 0 || to >= view.sorts.length) return;
+    updateView(dbId, view.id, (current) => {
+      const sorts = [...current.sorts];
+      sorts.splice(from, 1);
+      sorts.splice(to, 0, sort);
+      return { ...current, sorts };
+    });
+  };
   return (
     <>
-      {view.sorts.length === 0 && <p className="muted small">{t('database.noSorts')}</p>}
-      {view.sorts.map((sort, index) => (
-        <div key={`${sort.prop}-${index}`} className="db-rule">
-          <input
-            type="checkbox"
-            aria-label={t('database.useSort')}
-            title={t('database.useSort')}
-            checked={!sort.off}
-            onChange={(event) => changeSort(shown, index, switched(event.target.checked))}
-          />
-          <SortFields {...shown} sort={sort} index={index} />
-          <button
-            type="button"
-            className="icon-button tiny"
-            aria-label={t('database.removeSort')}
-            onClick={() => removeSort(shown, index)}
-          >
-            <X size={13} />
-          </button>
-        </div>
-      ))}
+      {view.sorts.length === 0 ? (
+        <p className="muted small">{t('database.noSorts')}</p>
+      ) : (
+        <ul className="db-prop-list db-option-list">
+          {view.sorts.map((sort, index) => (
+            <li
+              key={index}
+              className={`db-rule${dragging === sort ? ' is-dragging' : over === index ? ' is-over' : ''}`}
+              onDragOver={(event) => {
+                if (!dragging) return;
+                event.preventDefault();
+                setOver(index);
+              }}
+              onDrop={(event) => {
+                if (!dragging) return;
+                event.preventDefault();
+                move(dragging, index);
+                stop();
+              }}
+            >
+              {view.sorts.length > 1 && (
+                <button
+                  type="button"
+                  className="icon-button tiny drag-grip"
+                  draggable
+                  aria-label={t('database.moveOptionAria', { name: propName(database, sort.prop) })}
+                  title={t('database.moveOptionHint')}
+                  onDragStart={(event) => {
+                    event.dataTransfer.effectAllowed = 'move';
+                    event.dataTransfer.setData('text/x-morrow-sort', String(index));
+                    setDragging(sort);
+                  }}
+                  onDragEnd={stop}
+                  onKeyDown={(event) => {
+                    if (event.key !== 'ArrowUp' && event.key !== 'ArrowDown') return;
+                    event.preventDefault();
+                    const to = index + (event.key === 'ArrowUp' ? -1 : 1);
+                    move(sort, to);
+                    const grips = event.currentTarget
+                      .closest('ul')
+                      ?.querySelectorAll<HTMLButtonElement>('.drag-grip');
+                    grips?.[to]?.focus();
+                  }}
+                >
+                  <GripVertical size={13} />
+                </button>
+              )}
+              <input
+                type="checkbox"
+                aria-label={t('database.useSort')}
+                title={t('database.useSort')}
+                checked={!sort.off}
+                onChange={(event) => changeSort(shown, index, switched(event.target.checked))}
+              />
+              <SortFields {...shown} sort={sort} index={index} />
+              <button
+                type="button"
+                className="icon-button tiny"
+                aria-label={t('database.removeSort')}
+                onClick={() => removeSort(shown, index)}
+              >
+                <X size={13} />
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
       <button type="button" className="link-button" onClick={() => addSort(shown, TITLE_PROP)}>
         <Plus size={13} /> {t('database.addASort')}
       </button>

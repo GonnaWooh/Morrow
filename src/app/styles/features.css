@@ -807,6 +807,9 @@ textarea.text-input.small {
 .db-rule > input[type='checkbox'] {
   flex: none;
 }
+.db-panel:has(> .db-option-list > .db-rule) {
+  min-width: min(328px, calc(100vw - 24px));
+}
 .db-panel:has(> .db-rule) {
   min-width: min(300px, calc(100vw - 24px));
 }
