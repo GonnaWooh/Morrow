@@ -9,7 +9,7 @@ import { restartIn } from './vaults';
 import { getSession } from './workspace';
 
 const AUTO_SYNC_MS = 90_000;
-const AFTER_EDIT_MS = 12_000;
+const AFTER_EDIT_MS = 3_000;
 
 export interface SyncResult {
   ok: boolean;
@@ -18,9 +18,8 @@ export interface SyncResult {
   error?: string;
 }
 
-let running: Promise<SyncResult> | null = null;
+let running: { peerId: string; result: Promise<SyncResult> } | null = null;
 
-// one pull from one computer, then that computer is asked to pull from this one
 // the last things that went wrong with sync on this device, for the diagnostics copied from settings
 const log: string[] = [];
 export function noteSyncProblem(message: string): void {
@@ -51,8 +50,14 @@ export async function syncDiagnostics(): Promise<string> {
 }
 
 export async function syncWith(peerId: string, options: { askBack?: boolean } = {}): Promise<SyncResult> {
-  running ??= pullFrom(peerId, options.askBack !== false).finally(() => (running = null));
-  return running;
+  // only share a result with the same peer, and never write two pulls into a vault at once
+  while (running) {
+    if (running.peerId === peerId) return running.result;
+    await running.result;
+  }
+  const result = pullFrom(peerId, options.askBack !== false).finally(() => (running = null));
+  running = { peerId, result };
+  return result;
 }
 
 async function pullFrom(peerId: string, askBack: boolean): Promise<SyncResult> {
@@ -78,7 +83,8 @@ async function pullFrom(peerId: string, askBack: boolean): Promise<SyncResult> {
       };
     }
     commitEditors();
-    await getSession().flush();
+    if (!(await getSession().flush()))
+      return { ok: false, received: 0, conflicts: 0, error: t('topBar.saveFailed') };
     const local = await vault.manifest();
     const answer = (await sync.request(peerId, { op: 'manifest', vaultId: here.id })) as {
       manifest?: Record<string, string>;
@@ -174,22 +180,61 @@ export async function syncAll(quiet = true): Promise<void> {
 export function startAutoSync(): () => void {
   const sync = desktop?.sync;
   if (!sync) return () => {};
-  const interval = setInterval(() => void syncAll(), AUTO_SYNC_MS);
-  let soon: ReturnType<typeof setTimeout> | null = null;
+  let stopped = false;
+  let busy = false;
+  let again = false;
+  const run = async () => {
+    // the network can come back while a request on the old route is still timing out
+    if (busy) {
+      again = true;
+      return;
+    }
+    busy = true;
+    try {
+      do {
+        again = false;
+        await syncAll();
+      } while (!stopped && again);
+    } finally {
+      busy = false;
+    }
+  };
+  let soon = setTimeout(run, 0);
+  const wake = () => {
+    clearTimeout(soon);
+    soon = setTimeout(run, 0);
+  };
+  const onVisible = () => {
+    if (document.visibilityState === 'visible') wake();
+  };
+  // switching from wifi to mobile data can leave the device online throughout
+  const connection = (navigator as Navigator & { connection?: EventTarget & { type?: string } }).connection;
+  let network = connection?.type;
+  const onChange = () => {
+    if (network === connection?.type) return;
+    network = connection?.type;
+    if (network !== 'none') wake();
+  };
+  document.addEventListener('visibilitychange', onVisible);
+  window.addEventListener('online', wake);
+  connection?.addEventListener('change', onChange);
+  const interval = setInterval(wake, AUTO_SYNC_MS);
   const stopSaves = getSession().queue.subscribe(() => {
     if (getSession().queue.status.state !== 'saved') return;
-    if (soon) clearTimeout(soon);
-    soon = setTimeout(() => void syncAll(), AFTER_EDIT_MS);
+    clearTimeout(soon);
+    soon = setTimeout(run, AFTER_EDIT_MS);
   });
   const stopEvents = sync.onEvent((event) => {
     if (event.type === 'pull-requested') void syncWith(event.peerId, { askBack: false });
     if (event.type === 'paired') toast(t('toasts.pairedWith', { name: event.name }));
   });
-  const first = setTimeout(() => void syncAll(), 5000);
   return () => {
+    stopped = true;
     clearInterval(interval);
-    clearTimeout(first);
-    if (soon) clearTimeout(soon);
+    clearTimeout(soon);
+    document.removeEventListener('visibilitychange', onVisible);
+    window.removeEventListener('online', wake);
+    connection?.removeEventListener('change', onChange);
     stopSaves();
     stopEvents();
   };
