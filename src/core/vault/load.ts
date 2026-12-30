@@ -11,6 +11,7 @@ import { foldText } from '../search';
 import { compareSiblings, foldersOf } from '../tree';
 import { desiredName } from './layout';
 import type { Layout, Placement } from './layout';
+import { validWikiFileId, wikiFileHref } from './wikiFile';
 import { readPageText, takeProperties } from './pageFile';
 import type { PageSource } from './pageFile';
 import { impliedTitle } from './pageFile';
@@ -390,6 +391,13 @@ export function parseOptions(
 ): ParseOptions {
   return {
     resolvePage: (target) => resolver.resolve(target, dir),
+    resolveFileLink: (target) => {
+      const decoded = safeDecode(target);
+      if (/^[~/]|[\\:?#]/.test(decoded) || resolveRelative(dir, decoded) === null) return null;
+      const file = resolveFileHref?.(target);
+      if (!file || !validWikiFileId(file.fileId)) return null;
+      return { dir, fileId: file.fileId, href: wikiFileHref(dir, file.fileId) };
+    },
     resolveLink: (href) => {
       if (/^[a-z][a-z0-9+.-]*:/i.test(href) || href.startsWith('#')) return null;
       const decoded = safeDecode(href.split('#')[0]!);

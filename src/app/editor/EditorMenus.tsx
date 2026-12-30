@@ -73,6 +73,8 @@ import type { LucideIcon } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { writtenAlt } from '../../core/files';
 import { pageIdFromHref } from '../../core/links';
+import { dirname } from '../../core/vault/paths';
+import { wikiFileHref, wikiFileOf } from '../../core/vault/wikiFile';
 import { COLORS } from '../../core/model';
 import type { ColorName } from '../../core/model';
 import { shortcutOf, withKeys } from '../shortcuts';
@@ -151,6 +153,16 @@ export function normalizeHref(raw: string): string | null {
   return `https://${value}`;
 }
 
+// Resolve against the current note and file locations, including moves since the editor opened.
+export function editorHref(attrs: Record<string, unknown>): string {
+  const file = wikiFileOf(attrs);
+  if (!file) return String(attrs.href ?? '');
+  const route = activeRoute();
+  const session = getSession();
+  const pagePath = route.name === 'page' ? session.pathOf(route.id) : null;
+  return wikiFileHref(dirname(pagePath ?? ''), session.currentFileId(file.fileId));
+}
+
 export function openHref(href: string): void {
   const pageId = pageIdFromHref(href);
   if (pageId) openPage(pageId);
@@ -168,7 +180,7 @@ async function openLocal(href: string): Promise<void> {
 }
 
 export function LinkInput({ editor, onDone }: { editor: Editor; onDone: () => void }) {
-  const [value, setValue] = useState(() => String(editor.getAttributes('link').href ?? ''));
+  const [value, setValue] = useState(() => editorHref(editor.getAttributes('link')));
   const [error, setError] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
   useEffect(() => inputRef.current?.focus(), []);
@@ -308,7 +320,7 @@ export function useMarks(editor: Editor) {
       align: textAlignAt(current),
       // words in a list's items, a heading there would take the line out of its list
       inList: current.isActive('listItem') || current.isActive('taskItem'),
-      href: String(current.getAttributes('link').href ?? ''),
+      href: editorHref(current.getAttributes('link')),
     }),
   });
 }
