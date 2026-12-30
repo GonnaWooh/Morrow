@@ -341,16 +341,33 @@ pub async fn capture<R: Runtime>(
 #[cfg(windows)]
 pub fn setup_webview<R: Runtime>(window: &WebviewWindow<R>) {
     use tauri::Emitter;
-    use webview2_com::AcceleratorKeyPressedEventHandler;
     use webview2_com::Microsoft::Web::WebView2::Win32::{
         COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN, COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN,
     };
+    use webview2_com::{AcceleratorKeyPressedEventHandler, ProcessFailedEventHandler};
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         GetKeyState, VK_CONTROL, VK_END, VK_HOME, VK_MENU, VK_SHIFT,
     };
     let target = window.clone();
     let _ = window.with_webview(move |webview| {
         let controller = webview.controller();
+        // keep only the latest webview failure, never paths, keystrokes or document contents
+        if let Ok(core) = unsafe { controller.CoreWebView2() } {
+            let failed = ProcessFailedEventHandler::create(Box::new(|_, args| {
+                if let Some(args) = args {
+                    let mut kind = Default::default();
+                    unsafe { args.ProcessFailedKind(&mut kind)? };
+                    let _ = std::fs::write(
+                        crate::paths::data_dir().join("webview-failure.json"),
+                        serde_json::json!({"time": crate::paths::now_ms(), "kind":kind.0})
+                            .to_string(),
+                    );
+                }
+                Ok(())
+            }));
+            let mut token = Default::default();
+            let _ = unsafe { core.add_ProcessFailed(&failed, &mut token) };
+        }
         let handler = AcceleratorKeyPressedEventHandler::create(Box::new(move |_, args| {
             let Some(args) = args else {
                 return Ok(());

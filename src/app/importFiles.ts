@@ -65,6 +65,11 @@ async function pickImports(): Promise<Picked[]> {
 }
 
 export async function importMarkdown(parentId: PageId | null = null): Promise<void> {
+  // the native archive and its progress events belong to the main window
+  if (desktop?.windows?.role === 'secondary') {
+    await desktop.windows.emit('main', 'window:import', parentId);
+    return;
+  }
   const picked = await pickImports();
   const [first] = picked;
   if (!first) return;

@@ -1,6 +1,7 @@
 import { commitEditors } from './editor/commits';
 import { COPY_LEGACY_KEY } from './legacy';
-import { desktop } from './platform/desktop';
+import { flushNotifications } from './notifications';
+import { desktop, isSecondaryWindow } from './platform/desktop';
 import { startPreferences } from './platform/preferences';
 import { startWithVault } from './platform/vaultStorage';
 import { placeLeftIn } from './tabs';
@@ -10,8 +11,9 @@ import { getSession } from './workspace';
 
 // the window starts over in a vault just picked, with that vault's own settings and tabs, where its open tab
 // was left. the address of a page in the vault it leaves means nothing there
-export async function restartIn(dir: string): Promise<void> {
+async function restartIn(dir: string): Promise<void> {
   const opening = (await desktop?.vault?.state().catch(() => null))?.current ?? dir;
+  await desktop?.windows?.resetSecondary();
   startPreferences(opening);
   startWithVault(opening);
   history.replaceState(null, '', placeLeftIn(opening) ?? '#/');
@@ -19,21 +21,32 @@ export async function restartIn(dir: string): Promise<void> {
 }
 
 // opens another folder: pending edits are saved, then the window starts over with the new vault
-export async function switchVault(dir: string, options: { copyLegacy?: boolean } = {}): Promise<boolean> {
+export async function switchVault(
+  dir: string,
+  options: { copyLegacy?: boolean; syncAfterOpen?: string } = {},
+): Promise<boolean> {
   const vault = desktop?.vault;
   if (!vault) return false;
+  if (isSecondaryWindow() && desktop?.windows) {
+    commitEditors();
+    await getSession().flush();
+    await desktop.windows.emit('main', 'window:switch-vault', { dir, options });
+    return true;
+  }
   try {
     commitEditors();
     await getSession().flush();
   } catch {
     // no workspace is open yet when choosing the first vault
   }
+  await flushNotifications();
   const result = await vault.select(dir);
   if (!result.ok) {
     toast(result.error ?? t('toasts.folderCouldNotOpen'), { tone: 'error' });
     return false;
   }
   if (options.copyLegacy) sessionStorage.setItem(COPY_LEGACY_KEY, '1');
+  if (options.syncAfterOpen) sessionStorage.setItem('morrow.syncAfterOpen', options.syncAfterOpen);
   await restartIn(dir);
   return true;
 }

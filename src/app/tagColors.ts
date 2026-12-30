@@ -4,7 +4,7 @@ import { useSyncExternalStore } from 'react';
 import { COLORS } from '../core/model';
 import type { ColorName } from '../core/model';
 import { setPickedTagColors } from '../core/tags';
-import { desktop } from './platform/desktop';
+import { desktop, isSecondaryWindow } from './platform/desktop';
 
 const FILE = '.morrow/tag-colors.json';
 let colors: Record<string, ColorName> = {};
@@ -47,6 +47,11 @@ export function useTagColors(): Record<string, ColorName> {
   );
 }
 
+export function reloadTagColors(): Promise<void> {
+  loaded = null;
+  return loadTagColors();
+}
+
 export async function setTagColor(name: string, color: ColorName | null): Promise<void> {
   await loadTagColors();
   const next = { ...colors };
@@ -56,4 +61,7 @@ export async function setTagColor(name: string, color: ColorName | null): Promis
   await desktop?.vault?.apply([
     { op: 'write', path: FILE, text: `${JSON.stringify({ colors: next }, null, 2)}\n` },
   ]);
+  void desktop?.windows?.emit(isSecondaryWindow() ? 'main' : 'all-secondary', 'window:meta-changed', {
+    kind: 'tagColors',
+  });
 }

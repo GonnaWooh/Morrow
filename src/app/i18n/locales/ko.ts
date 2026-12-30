@@ -474,6 +474,10 @@ export const ko: TranslationSchema = {
         '{name}이(가) 이 기기({mine})보다 구버전 Morrow를 사용 중입니다. 양쪽을 같은 버전으로 업데이트해 주세요.',
       notSeenLately: '최근에 연결되지 않음',
       synced: '{time} 동기화됨',
+      fixedAddress: '고정 주소',
+      fixedAddressHelp:
+        '상대 기기의 IPv4 주소를 입력하세요. 필요하면 포트도 함께 입력하세요. 비워 두면 자동으로 기기를 찾습니다.',
+      invalidAddress: '올바른 IPv4 주소를 입력하세요. 포트를 지정할 경우 1부터 65535까지 사용할 수 있습니다.',
       neverSynced: '동기화한 적 없음',
       syncNow: '지금 동기화',
       copyVault: '볼트 복사해 오기',
@@ -727,6 +731,7 @@ export const ko: TranslationSchema = {
     duplicate: '복제',
     moveTo: '이동…',
     openLocalGraph: '로컬 그래프 열기',
+    openInNewWindow: '새 창에서 열기',
     saveAsTemplate: '템플릿으로 저장',
     turnSubpagesIntoDatabase: '하위 페이지를 데이터베이스로 변환',
     turnIntoDatabase: '데이터베이스로 변환',
@@ -760,6 +765,8 @@ export const ko: TranslationSchema = {
     unpinTab: '탭 고정 해제',
     duplicateTab: '탭 복제',
     openSplit: '옆에 분할 화면으로 열기',
+    openInNewWindow: '새 창에서 열기',
+    moveToNewWindow: '새 창으로 이동',
     closeTab: '탭 닫기',
     closeNamedTab: '{title} 닫기',
     closeOtherTabs: '다른 탭 모두 닫기',
@@ -1967,6 +1974,8 @@ export const ko: TranslationSchema = {
     noMarkdownFound: '마크다운 파일을 찾지 못했습니다.',
     alreadyPresent: '{count}개 이미 있음',
     couldNotRead: '{count}개 읽지 못함',
+    equivalentPaths:
+      '‘{path}’와 이름이 같은 파일은 불러오지 않았습니다. 볼트를 닫고 두 파일의 이름을 다르게 바꾼 뒤 다시 열어 주세요.',
     syncNeedsDesktop: '동기화에는 데스크톱 앱이 필요합니다.',
     peerDifferentVault:
       '{name}에 다른 볼트({vault})가 열려 있습니다. 양쪽에서 같은 볼트를 열거나 먼저 복사해 주세요.',

@@ -14,16 +14,17 @@ import { fail } from '../core/result';
 import type { Result } from '../core/result';
 import { childrenOf } from '../core/tree';
 import type { SaveStatus } from '../storage/saveQueue';
-import type { WorkspaceSession } from '../storage/session';
+import type { SessionLike } from '../storage/sessionProtocol';
+import { isSecondaryWindow } from './platform/desktop';
 import { newId } from './platform/files';
 import { singleFile } from './platform/openedFile';
 import { getPreferences } from './platform/preferences';
 import { toast } from './ui';
 import { t, tp } from './i18n';
 
-let session: WorkspaceSession | null = null;
+let session: SessionLike | null = null;
 
-export function setSession(next: WorkspaceSession): void {
+export function setSession(next: SessionLike): void {
   session = next;
   // a rename still waiting in the workspace open before belongs to it, not to this one
   for (const pending of renames.values()) clearTimeout(pending.timer);
@@ -33,7 +34,7 @@ export function setSession(next: WorkspaceSession): void {
   setWeekStart(() => getPreferences().weekStart);
 }
 
-export function getSession(): WorkspaceSession {
+export function getSession(): SessionLike {
   if (!session) throw new Error('Workspace is not open yet.');
   return session;
 }
@@ -62,7 +63,7 @@ export function runAll(commands: Command[]): Result<WorkspaceState> {
   }
   // anything other than more typing in a title means the typing is done, a rename still waiting is followed
   // first so the links this change makes or breaks name the page as it is called now
-  if (commands.some((command) => command.type !== 'page.rename')) followPendingRenames();
+  beforeHostCommands(commands);
   const before = propertySnapshots(commands);
   const prior = getState();
   const result =
@@ -70,13 +71,20 @@ export function runAll(commands: Command[]): Result<WorkspaceState> {
   if (!result.ok) toast(result.error, { tone: 'error' });
   else {
     if (before) recordProperties(before);
-    syncBackRelations(prior, commands);
-    syncRenames(prior, commands);
-    runAutomations(prior, commands);
-    followRenames(prior, commands);
-    checkNames(commands);
+    // secondary windows let the primary host run automations and two-way relations once
+    if (!isSecondaryWindow()) {
+      runHostPostEffects(prior, commands);
+      checkNames(commands);
+    }
   }
   return result;
+}
+
+export function runHostPostEffects(prior: WorkspaceState, commands: Command[]): void {
+  syncBackRelations(prior, commands);
+  syncRenames(prior, commands);
+  runAutomations(prior, commands);
+  followRenames(prior, commands);
 }
 
 // a database that wants each name once warns when a row is given one another row has. a title is renamed on
@@ -149,7 +157,8 @@ function followRename(id: PageId): void {
   ]);
 }
 
-function followPendingRenames(): void {
+export function beforeHostCommands(commands: Command[]): void {
+  if (commands.every((command) => command.type === 'page.rename')) return;
   for (const id of [...renames.keys()]) followRename(id);
 }
 
