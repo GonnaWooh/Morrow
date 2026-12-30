@@ -1,4 +1,5 @@
 import type { PageId } from '../core/model';
+import { isSecondaryWindow } from './platform/desktop';
 
 // where each page was left, how far down it was scrolled and where the cursor was, so reopening a page or
 // morrow itself carries on from there
@@ -46,6 +47,7 @@ export function readingPlace(id: PageId): ReadingPlace | null {
 }
 
 export function rememberPlace(id: PageId, change: Partial<ReadingPlace>): void {
+  if (isSecondaryWindow()) return;
   const all = load();
   const next = { scroll: 0, from: 0, to: 0, ...all.get(id), ...change };
   // the most recent page goes last, the oldest are forgotten first
@@ -57,6 +59,7 @@ export function rememberPlace(id: PageId, change: Partial<ReadingPlace>): void {
 
 // writes what is still waiting, morrow calls this as it closes
 export function flushPlaces(): void {
+  if (isSecondaryWindow()) return;
   if (timer) save();
 }
 

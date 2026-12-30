@@ -3,6 +3,7 @@
 // .morrow/notifications.json, which does not sync, as each computer shows its own
 import { useSyncExternalStore } from 'react';
 import {
+  SNOOZE_CHOICES,
   addNotifications,
   readNotifications,
   snoozeTime,
@@ -17,6 +18,7 @@ import { desktop } from './platform/desktop';
 import { newId } from './platform/files';
 
 const FILE = '.morrow/notifications.json';
+const EVENT = 'window:notifications';
 const CHECK_EVERY_MS = 30_000;
 // more than this many missed at once are told in one notification, not a stack of them
 const MAX_TOLD_APART = 3;
@@ -32,6 +34,7 @@ const listeners = new Set<() => void>();
 
 function publish(next: NotificationEntry[]): void {
   entries = next;
+  if (desktop?.windows?.role === 'primary') void desktop.windows.emit('all-secondary', EVENT, { entries });
   syncBadge();
   listeners.forEach((listener) => listener());
 }
@@ -45,6 +48,7 @@ function syncBadge(): void {
 }
 
 export function loadNotifications(): Promise<void> {
+  if (desktop?.windows?.role === 'secondary') return Promise.resolve();
   loading ??= (async () => {
     try {
       const text = await desktop?.vault?.readText(FILE);
@@ -129,8 +133,23 @@ export function logNotifications(fresh: NewNotification[], now = Date.now()): vo
   save(addNotifications(entries, logged));
 }
 
+// only the main window owns the log and timer, so an older list cannot replace a new reminder
+type NotificationAction = {
+  action: 'load' | 'read' | 'readAll' | 'clear' | 'dismiss' | 'snooze';
+  id?: string;
+  read?: boolean;
+  choice?: SnoozeChoice;
+};
+
+function relay(change: NotificationAction): boolean {
+  if (desktop?.windows?.role !== 'secondary') return false;
+  void desktop.windows.emit('main', EVENT, change);
+  return true;
+}
+
 // marking a snoozed one unread brings it back now, or it would stay out of sight with nothing changed
 export function markRead(id: string, read = true): void {
+  if (relay({ action: 'read', id, read })) return;
   const changes = (entry: NotificationEntry) =>
     entry.id === id && (entry.read !== read || (!read && entry.snoozedUntil !== undefined));
   if (!entries.some(changes)) return;
@@ -145,21 +164,22 @@ export function markRead(id: string, read = true): void {
 }
 
 export function markAllRead(): void {
-  if (entries.every((entry) => entry.read)) return;
+  if (relay({ action: 'readAll' }) || entries.every((entry) => entry.read)) return;
   save(entries.map((entry) => (entry.read ? entry : { ...entry, read: true })));
 }
 
 export function dismissNotification(id: string): void {
-  save(entries.filter((entry) => entry.id !== id));
+  if (!relay({ action: 'dismiss', id })) save(entries.filter((entry) => entry.id !== id));
 }
 
 export function clearNotifications(): void {
-  if (entries.length) save([]);
+  if (!relay({ action: 'clear' }) && entries.length) save([]);
 }
 
 // put off until later, when it goes off again and is unread once more
 export function snoozeNotification(id: string, choice: SnoozeChoice, now = new Date()): number {
   const until = snoozeTime(choice, now);
+  if (relay({ action: 'snooze', id, choice })) return until;
   save(entries.map((entry) => (entry.id === id ? { ...entry, read: true, snoozedUntil: until } : entry)));
   return until;
 }
@@ -213,6 +233,28 @@ export function whileAwake(check: () => void, everyMs: number): () => void {
 
 // snoozed notifications come back when their time comes, and the badge follows the list
 export function startNotifications(): () => void {
+  const windows = desktop?.windows;
+  if (windows?.role === 'secondary') {
+    const stop = windows.on(EVENT, (raw) => publish(readNotifications(raw)));
+    relay({ action: 'load' });
+    return stop;
+  }
+  const stop = windows?.on(EVENT, (raw) => {
+    if (!raw || typeof raw !== 'object') return;
+    const { action, id, read, choice } = raw as Partial<NotificationAction>;
+    if (action === 'load')
+      void loadNotifications().then(() => windows.emit('all-secondary', EVENT, { entries }));
+    if (action === 'readAll') markAllRead();
+    if (action === 'clear') clearNotifications();
+    if (typeof id !== 'string') return;
+    if (action === 'read' && typeof read === 'boolean') markRead(id, read);
+    if (action === 'dismiss') dismissNotification(id);
+    if (action === 'snooze' && choice && SNOOZE_CHOICES.includes(choice)) snoozeNotification(id, choice);
+  });
   void loadNotifications().then(() => wake());
-  return whileAwake(() => wake(), CHECK_EVERY_MS);
+  const stopTimer = whileAwake(() => wake(), CHECK_EVERY_MS);
+  return () => {
+    stop?.();
+    stopTimer();
+  };
 }

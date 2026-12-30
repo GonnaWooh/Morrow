@@ -681,8 +681,18 @@ export function setPreferences(patch: Partial<Preferences>): void {
   for (const listener of listeners) listener();
 }
 
-function reread(): void {
+function reread(keepLayout = false): void {
+  const local = current;
   current = read();
+  if (keepLayout) {
+    current = {
+      ...current,
+      sidebarOpen: local.sidebarOpen,
+      assistantOpen: local.assistantOpen,
+      splitShare: local.splitShare,
+    };
+  }
+  if (current.spellcheck !== local.spellcheck) applySpellcheck(current.spellcheck);
   for (const listener of listeners) listener();
 }
 
@@ -709,9 +719,14 @@ export function startPreferences(vault: string): void {
 // a window that stays open behind the main one, the quick capture box, takes on what changes there
 if (typeof window !== 'undefined')
   window.addEventListener('storage', (event) => {
-    if (event.key !== null && event.key !== OPEN_VAULT_KEY && !event.key.startsWith(KEY)) return;
-    followOpenVault();
-    reread();
+    if (event.key === null || event.key === OPEN_VAULT_KEY) {
+      if (window.__MORROW_CAPTURE__) {
+        followOpenVault();
+        reread();
+      }
+    } else if (event.key === KEY || event.key === vaultKey(KEY)) {
+      reread(true);
+    }
   });
 
 // called whenever a preference changes, outside react

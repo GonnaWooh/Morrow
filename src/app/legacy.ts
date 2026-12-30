@@ -4,7 +4,7 @@ import type { FileId, PageMeta } from '../core/model';
 import { fail, ok } from '../core/result';
 import type { Result } from '../core/result';
 import { openRepository } from '../storage/repository';
-import type { WorkspaceSession } from '../storage/session';
+import type { SessionLike } from '../storage/sessionProtocol';
 import { t } from './i18n';
 
 const LEGACY_DB = 'morrow';
@@ -35,7 +35,7 @@ export async function legacyPageCount(): Promise<number> {
 }
 
 // copies every page, image and earlier version into the open vault, the old copy is left as it was
-export async function copyLegacyInto(session: WorkspaceSession): Promise<Result<number>> {
+export async function copyLegacyInto(session: SessionLike): Promise<Result<number>> {
   const repository = await openRepository(LEGACY_DB);
   try {
     const loaded = await repository.load();

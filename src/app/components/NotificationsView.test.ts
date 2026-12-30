@@ -84,6 +84,47 @@ async function mount() {
   return notifications;
 }
 
+it('lets secondary windows change the shared list without overwriting newer notifications', async () => {
+  const listeners = new Map<string, (raw: unknown) => void>();
+  const apply = vi.fn();
+  async function start(role: 'primary' | 'secondary') {
+    vi.resetModules();
+    (window as unknown as { morrow: unknown }).morrow = {
+      vault: { readText: async () => null, apply },
+      windows: {
+        role,
+        on: (_event: string, receive: (raw: unknown) => void) => {
+          listeners.set(role, receive);
+          return () => listeners.delete(role);
+        },
+        emit: async (target: string, _event: string, payload: unknown) =>
+          listeners.get(target === 'main' ? 'primary' : 'secondary')?.(payload),
+      },
+    };
+    const api = await import('../notifications');
+    const stop = api.startNotifications();
+    await api.loadNotifications();
+    return { ...api, stop };
+  }
+  const main = await start('primary');
+  main.logNotifications([{ kind: 'task', title: 'First', body: '' }], 1);
+  const other = await start('secondary');
+  try {
+    const id = other.getNotifications()[0]!.id;
+    main.logNotifications([{ kind: 'task', title: 'Second', body: '' }], 2);
+    other.markRead(id);
+    expect(main.getNotifications().map((entry) => entry.read)).toEqual([false, true]);
+    expect(other.getNotifications()).toEqual(main.getNotifications());
+    await other.flushNotifications();
+    expect(apply).not.toHaveBeenCalled();
+    await main.flushNotifications();
+    expect(apply).toHaveBeenCalledTimes(1);
+  } finally {
+    other.stop();
+    main.stop();
+  }
+});
+
 describe('the notifications page', () => {
   it('lists what went off, unread, with when it was due and whether it was missed', async () => {
     const notifications = await mount();

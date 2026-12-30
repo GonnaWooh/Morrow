@@ -1,4 +1,5 @@
 import type { PageId, WorkspaceState } from '../../core/model';
+import { pathKey } from '../../core/vault/paths';
 import { desktop } from './desktop';
 
 // the markdown file this window was opened for from outside every vault, null in a window with a vault
@@ -24,5 +25,10 @@ export function openedPage(state: WorkspaceState, pathOf: (id: PageId) => string
   const path = sessionStorage.getItem(KEY);
   sessionStorage.removeItem(KEY);
   if (!path) return null;
-  return Object.keys(state.pages).find((id) => pathOf(id) === path) ?? null;
+  const ids = Object.keys(state.pages);
+  const exact = ids.find((id) => pathOf(id) === path);
+  if (exact) return exact;
+  const key = pathKey(path);
+  const matches = ids.filter((id) => pathKey(pathOf(id) ?? '') === key);
+  return matches.length === 1 ? matches[0]! : null;
 }

@@ -21,10 +21,10 @@ mod sync;
 mod tray;
 mod updates;
 mod vault;
+mod windows;
 
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use tauri::ipc::{InvokeBody, Request, Response};
 use tauri::{
@@ -43,8 +43,6 @@ const FILE_SCHEME: &str = "morrow-file";
 // the window's first colours, before the interface says which theme it uses
 const LIGHT: tauri::window::Color = tauri::window::Color(0xf8, 0xf8, 0xf7, 0xff);
 const DARK: tauri::window::Color = tauri::window::Color(0x20, 0x20, 0x20, 0xff);
-
-static READY_TO_CLOSE: AtomicBool = AtomicBool::new(false);
 
 // a file of a vault the system asked morrow to open, until the interface takes it: the vault and the path in it
 static OPENED: Mutex<Option<(String, String)>> = Mutex::new(None);
@@ -74,6 +72,7 @@ fn command<R: Runtime>(app: &AppHandle<R>, id: &str) {
 
 fn bring_forward<R: Runtime>(app: &AppHandle<R>) {
     if let Some(window) = main_window(app) {
+        windows::set_main_hidden(false);
         #[cfg(desktop)]
         let _ = window.unminimize();
         let _ = window.show();
@@ -402,11 +401,121 @@ fn take_opened() -> Option<Value> {
 // ---- the app
 
 #[tauri::command]
-fn close_ready<R: Runtime>(app: AppHandle<R>) {
-    READY_TO_CLOSE.store(true, Ordering::SeqCst);
-    if let Some(window) = main_window(&app) {
-        let _ = window.close();
+fn close_ready<R: Runtime>(app: AppHandle<R>, window: WebviewWindow<R>) {
+    let label = window.label();
+    if label == "main" {
+        windows::complete_main_close(&app);
+        return;
     }
+    windows::mark_close_ready(label);
+    let _ = window.close();
+}
+
+#[cfg(desktop)]
+#[tauri::command]
+async fn window_open<R: Runtime>(
+    app: AppHandle<R>,
+    window: WebviewWindow<R>,
+    hash: Option<String>,
+) -> Res<String> {
+    windows::create_secondary_window(&app, &window, hash.as_deref(), None, &info_script())
+}
+
+#[cfg(not(desktop))]
+#[tauri::command]
+async fn window_open(_hash: Option<String>) -> Res<String> {
+    Err("Multiple windows are only supported on desktop.".into())
+}
+
+#[cfg(desktop)]
+#[tauri::command]
+async fn window_detach_tab<R: Runtime>(
+    app: AppHandle<R>,
+    window: WebviewWindow<R>,
+    hash: Option<String>,
+) -> Res<Option<String>> {
+    windows::detach_tab_if_outside(&app, &window, hash.as_deref(), &info_script())
+}
+
+#[cfg(not(desktop))]
+#[tauri::command]
+async fn window_detach_tab(_hash: Option<String>) -> Res<Option<String>> {
+    Ok(None)
+}
+
+#[tauri::command]
+fn window_close_self<R: Runtime>(window: WebviewWindow<R>) {
+    let _ = window.close();
+}
+
+#[tauri::command]
+fn window_list() -> Vec<String> {
+    windows::secondary_labels()
+}
+
+#[tauri::command]
+fn window_emit<R: Runtime>(
+    app: AppHandle<R>,
+    target: String,
+    event: String,
+    payload: Value,
+) -> Res<()> {
+    if target == "main" && event == "window:import" {
+        bring_forward(&app);
+    }
+    windows::emit_to_target(&app, &target, &event, payload)
+}
+
+#[tauri::command]
+async fn window_request_snapshot<R: Runtime>(
+    app: AppHandle<R>,
+    window: WebviewWindow<R>,
+) -> Res<Response> {
+    let label = window.label().to_string();
+    let (request_id, recv) = windows::register_snapshot_request();
+    if let Err(error) = app.emit_to(
+        "main",
+        "window:snapshot-requested",
+        json!({ "target": label, "requestId": request_id }),
+    ) {
+        windows::cancel_snapshot_request(&request_id);
+        return Err(error.to_string());
+    }
+    match tokio::time::timeout(std::time::Duration::from_secs(15), recv).await {
+        Ok(Ok(bytes)) => Ok(Response::new(bytes)),
+        Ok(Err(_)) => Err("Main window did not send workspace data.".into()),
+        Err(_) => {
+            windows::cancel_snapshot_request(&request_id);
+            Err("Timed out waiting for workspace data.".into())
+        }
+    }
+}
+
+#[tauri::command]
+fn window_provide_snapshot(request: Request<'_>) -> Res<()> {
+    let request_id = header(&request, "request-id").ok_or("Missing snapshot request id.")?;
+    let Some(bytes) = body_bytes(&request) else {
+        return Err("Invalid snapshot data.".into());
+    };
+    windows::provide_snapshot(&request_id, bytes)
+}
+
+#[tauri::command]
+fn window_stash_blob(request: Request<'_>) -> Res<String> {
+    let Some(bytes) = body_bytes(&request) else {
+        return Err("Invalid file data.".into());
+    };
+    windows::stash_blob(bytes)
+}
+
+#[tauri::command]
+fn window_take_blob(id: String) -> Res<Response> {
+    windows::take_blob(&id).map(Response::new)
+}
+
+#[tauri::command]
+fn window_reset_secondary<R: Runtime>(app: AppHandle<R>) {
+    windows::reset_secondary_windows(&app);
 }
 
 #[tauri::command]
@@ -983,6 +1092,7 @@ fn notify<R: Runtime>(app: AppHandle<R>, title: String, body: String) {
 // asks where to save, starting in documents with the name given
 async fn ask_save_path<R: Runtime>(
     app: &AppHandle<R>,
+    parent: Option<&WebviewWindow<R>>,
     title: &str,
     name: &str,
     filter: Option<(&str, &str)>,
@@ -997,9 +1107,11 @@ async fn ask_save_path<R: Runtime>(
         dialog = dialog.add_filter(label, &[extension]);
     }
     #[cfg(desktop)]
-    if let Some(window) = main_window(app) {
+    if let Some(window) = parent.cloned().or_else(|| main_window(app)) {
         dialog = dialog.set_parent(&window);
     }
+    #[cfg(not(desktop))]
+    let _ = parent;
     let (send, receive) = tokio::sync::oneshot::channel();
     dialog.save_file(move |path| {
         let _ = send.send(path.and_then(|path| path.into_path().ok()));
@@ -1142,7 +1254,11 @@ async fn archive_close(keep: bool) -> Res<()> {
 
 // a file the interface made, such as an export or a backup, saved where the person picks
 #[tauri::command]
-async fn save_file<R: Runtime>(app: AppHandle<R>, request: Request<'_>) -> Res<Value> {
+async fn save_file<R: Runtime>(
+    app: AppHandle<R>,
+    window: WebviewWindow<R>,
+    request: Request<'_>,
+) -> Res<Value> {
     let name = header(&request, "name").unwrap_or_else(|| "Untitled".into());
     let Some(data) = body_bytes(&request) else {
         return Err("Invalid file data.".into());
@@ -1151,7 +1267,7 @@ async fn save_file<R: Runtime>(app: AppHandle<R>, request: Request<'_>) -> Res<V
         .extension()
         .map(|ext| ext.to_string_lossy().into_owned());
     let filter = extension.as_deref().map(|ext| (ext, ext));
-    let Some(path) = ask_save_path(&app, "Save", &name, filter).await else {
+    let Some(path) = ask_save_path(&app, Some(&window), "Save", &name, filter).await else {
         return Ok(json!({ "ok": false, "error": null }));
     };
     let target = path.clone();
@@ -1181,6 +1297,7 @@ async fn export_pdf<R: Runtime>(
     let base = paths::safe_file_name(&name, "Page");
     let Some(path) = ask_save_path(
         &app,
+        Some(&window),
         "Export as PDF",
         &format!("{base}.pdf"),
         Some(("PDF", "pdf")),
@@ -1227,6 +1344,7 @@ async fn export_png<R: Runtime>(
     let base = paths::safe_file_name(&name, "Canvas");
     let Some(path) = ask_save_path(
         &app,
+        Some(&window),
         "Save as image",
         &format!("{base}.png"),
         Some(("PNG", "png")),
@@ -1258,15 +1376,17 @@ async fn vault_state() -> Res<Value> {
 
 #[cfg(desktop)]
 #[tauri::command]
-async fn vault_choose<R: Runtime>(app: AppHandle<R>, start: Option<String>) -> Option<String> {
+async fn vault_choose<R: Runtime>(
+    app: AppHandle<R>,
+    window: WebviewWindow<R>,
+    start: Option<String>,
+) -> Option<String> {
     let mut dialog = app
         .dialog()
         .file()
         .set_title("Choose a folder for your notes")
         .set_directory(vault::chooser_start(start));
-    if let Some(window) = main_window(&app) {
-        dialog = dialog.set_parent(&window);
-    }
+    dialog = dialog.set_parent(&window);
     let (send, receive) = tokio::sync::oneshot::channel();
     dialog.pick_folder(move |path| {
         let _ = send.send(path.and_then(|path| path.into_path().ok()));
@@ -1654,7 +1774,10 @@ async fn sync_enable<R: Runtime>(app: AppHandle<R>, enabled: bool) -> Res<()> {
 #[allow(unused_variables)]
 async fn allow_local_network<R: Runtime>(app: &AppHandle<R>) {
     #[cfg(target_os = "android")]
-    sync::LOCAL_NETWORK_ALLOWED.store(device::local_network(app, true).await, Ordering::Relaxed);
+    sync::LOCAL_NETWORK_ALLOWED.store(
+        device::local_network(app, true).await,
+        std::sync::atomic::Ordering::Relaxed,
+    );
 }
 
 #[tauri::command]
@@ -1705,8 +1828,12 @@ async fn update_check() -> Value {
 }
 
 #[tauri::command]
-async fn update_download<R: Runtime>(app: AppHandle<R>) -> Value {
-    match updates::download(move |share| to_window(&app, "update:progress", share)).await {
+async fn update_download<R: Runtime>(window: WebviewWindow<R>) -> Value {
+    match updates::download(move |share| {
+        let _ = window.emit("update:progress", share);
+    })
+    .await
+    {
         Ok(()) => json!({ "ok": true }),
         Err(error) => json!({ "ok": false, "error": error }),
     }
@@ -1783,9 +1910,7 @@ fn acp_hooks<R: Runtime>(app: &AppHandle<R>) -> std::sync::Arc<acp::HostHooks> {
     std::sync::Arc::new(acp::HostHooks {
         emit: Box::new(move |payload| to_window(&emit_handle, "acp:event", payload)),
         notify_if_unfocused: Box::new(move |title, body| {
-            let focused = main_window(&notify_handle)
-                .and_then(|w| w.is_focused().ok())
-                .unwrap_or(false);
+            let focused = windows::any_window_focused(&notify_handle);
             if !focused {
                 let t: String = title.chars().take(200).collect();
                 let b: String = body.chars().take(500).collect();
@@ -1841,6 +1966,7 @@ async fn acp_detect_node() -> Option<String> {
 #[tauri::command]
 async fn acp_pick_directory<R: Runtime>(
     app: AppHandle<R>,
+    window: WebviewWindow<R>,
     start: Option<String>,
 ) -> Option<String> {
     let initial = start
@@ -1854,9 +1980,7 @@ async fn acp_pick_directory<R: Runtime>(
         .file()
         .set_title("Choose working directory for agent")
         .set_directory(initial);
-    if let Some(window) = main_window(&app) {
-        dialog = dialog.set_parent(&window);
-    }
+    dialog = dialog.set_parent(&window);
     let (send, receive) = tokio::sync::oneshot::channel();
     dialog.pick_folder(move |path| {
         let _ = send.send(path.and_then(|p| p.into_path().ok()));
@@ -2141,6 +2265,7 @@ fn info_script() -> String {
 // closes the window without ending morrow. what was written is saved, as the computer may be turned off next
 #[cfg(desktop)]
 fn put_away<R: Runtime>(app: &AppHandle<R>) {
+    windows::set_main_hidden(true);
     command(app, "app.putAway");
     let Some(window) = main_window(app) else {
         return;
@@ -2182,6 +2307,7 @@ fn show_first<R: Runtime>(
 
 fn create_window<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
     let handle = app.clone();
+    let script = windows::window_script(&info_script(), "main", "primary", None);
     let file = app
         .try_state::<SingleFile>()
         .and_then(|single| single.0.clone());
@@ -2199,7 +2325,7 @@ fn create_window<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
         .inner_size(width, height)
         .min_inner_size(520.0, 420.0)
         .visible(false)
-        .initialization_script(info_script())
+        .initialization_script(script)
         .disable_drag_drop_handler()
         // links to the web open in the browser, the window only ever shows morrow itself. the web view also
         // asks here for the frames of websites shown in a page, those the page asked for are let through
@@ -2261,7 +2387,7 @@ fn create_window<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
         }
         // the interface writes pending edits and a backup before the window closes, for five seconds at most
         if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-            if READY_TO_CLOSE.load(Ordering::SeqCst) {
+            if windows::is_close_ready("main") {
                 vault::close();
                 return;
             }
@@ -2271,13 +2397,15 @@ fn create_window<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
                 put_away(&closing);
                 return;
             }
+            if !windows::begin_close("main") {
+                return;
+            }
             command(&closing, "app.prepareToClose");
             let later = closing.clone();
             tauri::async_runtime::spawn(async move {
                 tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-                READY_TO_CLOSE.store(true, Ordering::SeqCst);
-                if let Some(window) = main_window(&later) {
-                    let _ = window.close();
+                if windows::is_closing("main") {
+                    windows::complete_main_close(&later);
                 }
             });
         }
@@ -2312,19 +2440,38 @@ pub fn run() {
     #[cfg(desktop)]
     if !alone {
         builder = builder
-            .plugin(tauri_plugin_single_instance::init(
-                |app, args, cwd| match file_in(args.into_iter().skip(1), Path::new(&cwd)) {
-                    Some(file) => open_given(app, &file),
-                    None => bring_forward(app),
-                },
-            ))
+            .plugin(tauri_plugin_single_instance::init(|app, args, cwd| {
+                if let Some(file) = file_in(args.into_iter().skip(1), Path::new(&cwd)) {
+                    open_given(app, &file);
+                    return;
+                }
+                let app = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    let Some(main) = main_window(&app) else {
+                        return;
+                    };
+                    let visible = main.is_visible().unwrap_or(false);
+                    let minimized = main.is_minimized().unwrap_or(false);
+                    if windows::should_restore_main(windows::is_main_hidden(), visible, minimized) {
+                        bring_forward(&app);
+                    } else {
+                        let _ = windows::create_secondary_window(
+                            &app,
+                            &main,
+                            None,
+                            None,
+                            &info_script(),
+                        );
+                    }
+                });
+            }))
             .plugin(
                 tauri_plugin_window_state::Builder::default()
                     .with_state_flags(
                         tauri_plugin_window_state::StateFlags::all()
                             - tauri_plugin_window_state::StateFlags::VISIBLE,
                     )
-                    .with_denylist(&["capture"])
+                    .with_filter(|label| label == "main")
                     .build(),
             );
     }
@@ -2393,6 +2540,16 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             close_ready,
+            window_open,
+            window_detach_tab,
+            window_close_self,
+            window_list,
+            window_emit,
+            window_request_snapshot,
+            window_provide_snapshot,
+            window_stash_blob,
+            window_take_blob,
+            window_reset_secondary,
             set_theme,
             set_zoom,
             spell_languages,
@@ -2525,6 +2682,7 @@ pub fn run() {
                 bring_forward(_app);
             }
             if let tauri::RunEvent::Exit = event {
+                windows::clear_ephemeral();
                 #[cfg(desktop)]
                 acp::kill_all();
                 sync::close();

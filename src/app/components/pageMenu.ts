@@ -5,6 +5,7 @@ import {
   Columns2,
   Copy,
   Database,
+  ExternalLink,
   Eye,
   Folder,
   FolderOpen,
@@ -300,6 +301,16 @@ export function pageMenuEntries(pageId: PageId, rename: () => void): MenuEntry[]
       icon: History,
       onSelect: () => openDialog({ kind: 'history', pageId }),
     },
+    ...(desktop?.windows
+      ? [
+          {
+            label: t('pageMenu.openInNewWindow'),
+            icon: ExternalLink,
+            onSelect: () =>
+              void desktop?.windows?.open(routeHash({ name: 'page', id: pageId, find: null })),
+          },
+        ]
+      : []),
     // a page with flashcards on it or inside it can be studied on its own
     ...(cardsInDeck(collectCards(getState()), getState().pages, pageId).length > 0
       ? [

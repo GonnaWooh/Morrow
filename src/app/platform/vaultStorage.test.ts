@@ -19,6 +19,19 @@ describe('what each vault keeps for itself', () => {
     window.location.hash = '';
   });
 
+  it('opens the requested file across Unicode spellings without guessing between files', async () => {
+    const { openedPage } = await import('./openedFile');
+    const { newPageMeta } = await import('../../core/model');
+    const page = newPageMeta({ id: 'a', parentId: null, title: '한글', createdAt: 1, order: 0 });
+    const state = { pages: { a: page, b: { ...page, id: 'b' } }, docs: {} };
+    const path = '한글.md';
+    sessionStorage.setItem('morrow.openFile', path.normalize('NFD'));
+    expect(openedPage(state, (id) => (id === 'a' ? path : null))).toBe('a');
+    expect(openedPage(state, () => path)).toBeNull();
+    sessionStorage.setItem('morrow.openFile', path.normalize('NFD'));
+    expect(openedPage(state, (id) => (id === 'a' ? path : '한글.MD'))).toBeNull();
+  });
+
   it('keeps the theme, language and settings of one vault out of another', async () => {
     const first = await openWindow();
     first.openPreferences(A, [A]);

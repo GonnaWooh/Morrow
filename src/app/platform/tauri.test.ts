@@ -3,6 +3,7 @@ import { readdirSync, readFileSync } from 'node:fs';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const native = vi.hoisted(() => ({
+  listen: vi.fn(async () => () => undefined),
   fullscreen: false,
   setFullscreen: vi.fn(async (value: boolean) => {
     native.fullscreen = value;
@@ -11,9 +12,10 @@ const native = vi.hoisted(() => ({
 }));
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn(async () => undefined) }));
-vi.mock('@tauri-apps/api/event', () => ({ listen: vi.fn(async () => () => undefined) }));
+vi.mock('@tauri-apps/api/event', () => ({ listen: native.listen }));
 vi.mock('@tauri-apps/api/window', () => ({
   getCurrentWindow: () => ({
+    label: 'window-1',
     isFullscreen: async () => native.fullscreen,
     setFullscreen: native.setFullscreen,
     toggleMaximize: async () => undefined,
@@ -49,6 +51,24 @@ const listenersOn = (platform: string) => {
 };
 
 const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+it('scopes event listeners to the current window so close commands do not leak', () => {
+  window.__MORROW_WINDOW__ = { label: 'window-1', role: 'secondary', initialHash: '#/page/p1' };
+  try {
+    native.listen.mockClear();
+    const bridge = bridgeOn('win32');
+    bridge.windows!.on('window:delta', () => {});
+    bridge.onCaptureText!(() => {});
+    expect(native.listen).toHaveBeenCalled();
+    for (const call of native.listen.mock.calls as unknown as Array<[string, unknown, { target: unknown }]>) {
+      expect(call[2]?.target).toEqual({ kind: 'WebviewWindow', label: 'window-1' });
+    }
+  } finally {
+    delete window.__MORROW_WINDOW__;
+    delete window.__MORROW_INFO__;
+    delete window.__TAURI_INTERNALS__;
+  }
+});
 
 describe('full screen', () => {
   beforeEach(() => {

@@ -15,6 +15,7 @@ import { StrictMode, useEffect, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { sampleCommands } from './core/sample';
 import { emptyOldTrash } from './app/operations';
+import { importMarkdown } from './app/importFiles';
 import { startRecurring } from './app/recurring';
 import { startReminders } from './app/reminders';
 import { startNotifications } from './app/notifications';
@@ -22,6 +23,8 @@ import { startDateReminders } from './app/propertyReminders';
 import { startFormulaAlerts } from './app/formulaAlerts';
 import { startCalendarReminders } from './app/calendarReminders';
 import { WorkspaceSession } from './storage/session';
+import { RemoteWorkspaceSession } from './storage/remoteSession';
+import { startWindowHost } from './storage/windowHost';
 import { VaultRepository } from './storage/vaultRepository';
 import { App, FileWindow } from './app/App';
 import { Logo } from './app/components/primitives';
@@ -29,15 +32,20 @@ import { VaultChooser } from './app/components/VaultChooser';
 import { QuickCaptureWindow } from './app/components/QuickCaptureWindow';
 import { commitEditors } from './app/editor/commits';
 import { COPY_LEGACY_KEY, copyLegacyInto, legacyPageCount } from './app/legacy';
-import { desktop } from './app/platform/desktop';
+import { desktop, isSecondaryWindow } from './app/platform/desktop';
 import { newId } from './app/platform/files';
 import { openedPage, setSingleFile, takeOpened } from './app/platform/openedFile';
 import { routeHash } from './app/router';
 import { desktopVaultBridge } from './app/platform/vault';
 import { resolvedPalette, resolvedTheme, getPreferences, openPreferences } from './app/platform/preferences';
 import { toast } from './app/ui';
-import { setSession } from './app/workspace';
+import { beforeHostCommands, runHostPostEffects, setSession } from './app/workspace';
 import { startPlugins } from './app/plugins';
+import { loadCustomCss } from './app/customCss';
+import { reloadTagColors } from './app/tagColors';
+import { reloadSidebarSections } from './app/sidebarSections';
+import { reloadFavoriteOrder } from './app/favoriteOrder';
+import { switchVault } from './app/vaults';
 
 type BootState =
   | { kind: 'loading' }
@@ -64,6 +72,19 @@ window.addEventListener('scroll', () => {
 async function openWorkspace(): Promise<BootState> {
   // morrow is a desktop app, pages are files in a folder the person chooses
   if (!desktop?.vault) return { kind: 'desktopOnly' };
+  if (isSecondaryWindow() && desktop.windows) {
+    if (desktop.windows.initialHash && (!window.location.hash || window.location.hash === '#/')) {
+      history.replaceState(null, '', desktop.windows.initialHash);
+    }
+    const opened = await RemoteWorkspaceSession.open(desktop.windows);
+    if (!opened.ok) return { kind: 'error', message: opened.error };
+    const session = opened.value;
+    session.beforeExternal = commitEditors;
+    session.setErrorHandler((message) => toast(message, { tone: 'error' }));
+    setSession(session);
+    startNotifications();
+    return { kind: 'ready' };
+  }
   const given = await takeOpened();
   if (given) await desktop.vault.select(given.vault);
   const vault = await desktop.vault.open();
@@ -105,6 +126,22 @@ async function openWorkspace(): Promise<BootState> {
   }
   await session.markInitialized();
   setSession(session);
+  if (desktop.windows?.role === 'primary') {
+    startWindowHost(session, desktop.windows, {
+      commitEditors,
+      idleWhenEmpty: true,
+      beforeCommands: beforeHostCommands,
+      onCommandApplied: runHostPostEffects,
+      onMetaChanged: (kind) => {
+        if (kind === 'customCss') void loadCustomCss();
+        else if (kind === 'tagColors') void reloadTagColors();
+        else if (kind === 'sidebarSections') void reloadSidebarSections();
+        else if (kind === 'favoriteOrder') void reloadFavoriteOrder();
+      },
+      onImport: (parentId) => void importMarkdown(parentId),
+      onSwitchVault: (dir, options) => void switchVault(dir, options),
+    });
+  }
   const page = openedPage(session.getState(), (id) => session.pathOf(id));
   if (page) history.replaceState(null, '', routeHash({ name: 'page', id: page, find: null }));
   startRecurring();

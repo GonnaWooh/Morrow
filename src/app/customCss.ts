@@ -1,5 +1,6 @@
 // your own styles for the app, kept in the vault as .morrow/style.css so they travel with your notes
 import { useSyncExternalStore } from 'react';
+import { desktop, isSecondaryWindow } from './platform/desktop';
 import { getSession } from './workspace';
 
 const FILE = 'style.css';
@@ -40,6 +41,24 @@ export async function saveCustomCss(text: string): Promise<void> {
   apply(css);
   for (const listener of listeners) listener();
   await getSession().writeMeta(FILE, css);
+  void desktop?.windows?.emit(isSecondaryWindow() ? 'main' : 'all-secondary', 'window:meta-changed', {
+    kind: 'customCss',
+  });
+}
+
+if (typeof window !== 'undefined') {
+  window.addEventListener('storage', (event) => {
+    if (event.key !== CUSTOM_CSS_KEY) return;
+    css = (event.newValue ?? '').slice(0, MAX_LENGTH);
+    let element = document.getElementById('morrow-custom-css') as HTMLStyleElement | null;
+    if (!element) {
+      element = document.createElement('style');
+      element.id = 'morrow-custom-css';
+      document.head.append(element);
+    }
+    element.textContent = css;
+    for (const listener of listeners) listener();
+  });
 }
 
 export function previewCustomCss(text: string): void {
