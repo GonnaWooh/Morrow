@@ -109,7 +109,9 @@ export function readRegistry(raw: unknown): Map<string, RegistryEntry> {
     if (num(value.trashed) !== undefined) entry.trashed = num(value.trashed)!;
     if (typeof value.parent === 'string' && ID_PATTERN.test(value.parent)) entry.parent = value.parent;
     if (typeof value.icon === 'string' && [...value.icon].length <= MAX_ICON_LENGTH) entry.icon = value.icon;
-    result.set(path, entry);
+    const key = path.normalize();
+    if (result.has(key)) throw new Error(`Duplicate workspace path: ${path}`);
+    result.set(key, entry);
   }
   return result;
 }
@@ -132,6 +134,18 @@ interface Candidate {
 }
 
 export function loadVault(scan: VaultScan, newId: () => string, now = Date.now()): LoadedVault {
+  const diskPaths = new Map<string, string>();
+  const check = (path: string) => {
+    const key = path.normalize();
+    const previous = diskPaths.get(key);
+    if (previous !== undefined && previous !== path)
+      throw new Error(`Two files have equivalent names: ${previous} and ${path}`);
+    diskPaths.set(key, path);
+  };
+  for (const { path } of scan.folders) check(path);
+  const diskFolders = new Map(diskPaths);
+  for (const { path } of scan.files) check(path);
+  for (const path of scan.others) check(path);
   const registry = readRegistry(scan.registry);
   const recent = readRecent(scan.recent);
   const problems: string[] = [];
@@ -140,21 +154,23 @@ export function loadVault(scan: VaultScan, newId: () => string, now = Date.now()
 
   // page files, the folder of each page is its path without the extension, but for a base
   const candidates: Candidate[] = [];
-  const pageFolders = new Set<string>();
+  const pageFolders = new Map<string, string>();
   for (const file of scan.files) {
     if (!isPageFile(file.path) || isHiddenPath(file.path) || file.path === TRASH_DIR) continue;
-    const folder = pageFolder(file.path);
+    const base = pageFolder(file.path);
+    const folder = diskFolders.get(base.normalize()) ?? base;
     if (folder === TRASH_DIR) continue;
     candidates.push({ key: file.path, folder, file, mtime: file.mtime, birthtime: file.birthtime });
-    for (let dir = dirname(folder); dir && dir !== TRASH_DIR; dir = dirname(dir)) pageFolders.add(dir);
+    for (let dir = dirname(folder); dir && dir !== TRASH_DIR; dir = dirname(dir))
+      pageFolders.set(dir.normalize(), dir);
   }
   // folders holding pages without a note of their own, and empty folders, become pages too
   const filed = new Set(candidates.map((candidate) => pathKey(candidate.folder)));
   for (const folder of scan.folders) {
     if (folder.path === TRASH_DIR || isHiddenPath(folder.path)) continue;
     // an attachments folder holds files, even emptied, it only becomes a page if someone keeps notes in it
-    if (isAttachmentFolder(folder.path) && !pageFolders.has(folder.path)) continue;
-    if (!pageFolders.has(folder.path) && !folder.empty) continue;
+    if (isAttachmentFolder(folder.path) && !pageFolders.has(folder.path.normalize())) continue;
+    if (!pageFolders.has(folder.path.normalize()) && !folder.empty) continue;
     if (filed.has(pathKey(folder.path))) continue;
     filed.add(pathKey(folder.path));
     candidates.push({
@@ -166,7 +182,7 @@ export function loadVault(scan: VaultScan, newId: () => string, now = Date.now()
     });
   }
   // a folder that holds pages but was not listed still needs a page
-  for (const dir of pageFolders) {
+  for (const dir of pageFolders.values()) {
     if (filed.has(pathKey(dir))) continue;
     filed.add(pathKey(dir));
     candidates.push({ key: dir, folder: dir, file: null, mtime: now, birthtime: now });
@@ -176,7 +192,7 @@ export function loadVault(scan: VaultScan, newId: () => string, now = Date.now()
   const usedIds = new Set<PageId>();
   const idOf = new Map<string, PageId>();
   for (const candidate of candidates) {
-    const known = registry.get(candidate.key)?.id;
+    const known = registry.get(candidate.key.normalize())?.id;
     if (known && !usedIds.has(known)) {
       usedIds.add(known);
       idOf.set(candidate.key, known);
@@ -210,7 +226,7 @@ export function loadVault(scan: VaultScan, newId: () => string, now = Date.now()
 
   for (const candidate of candidates) {
     const id = idOf.get(candidate.key)!;
-    const entry = registry.get(candidate.key);
+    const entry = registry.get(candidate.key.normalize());
     const parentFolder = dirname(candidate.folder);
     const trashRoot = parentFolder === TRASH_DIR;
     let parentId: PageId | null = null;

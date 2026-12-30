@@ -26,6 +26,7 @@ export interface ExternalPatch {
   removed: PageId[];
   unreadable: PageId[];
   readable: PageId[];
+  equivalentPath?: string;
 }
 
 export interface StoredFile {
