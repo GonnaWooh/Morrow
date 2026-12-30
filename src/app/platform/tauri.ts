@@ -14,6 +14,7 @@ interface NativeInfo {
   platform: string;
   capturesWindow: boolean;
   intelOnAppleSilicon?: boolean;
+  customBuild?: boolean;
 }
 
 interface NativeWindowInfo {
@@ -381,17 +382,20 @@ export function tauriBridge(): DesktopBridge | null {
       mark: (peerId) => invoke('sync_mark', { peerId }),
       onEvent: (listener) => subscribe('sync:event', listener),
     },
-    updates: {
-      check: () => invoke('update_check'),
-      install: async () => {
-        const downloaded = await invoke<{ ok: true } | { ok: false; error: string }>('update_download');
-        if (!downloaded.ok) return downloaded;
-        // the new version ends this one at once, so what was written meanwhile is saved the way it is on closing
-        await run('app.prepareToClose');
-        return invoke('update_install');
-      },
-      onProgress: (listener) => subscribe<number>('update:progress', listener),
-    },
+    // upstream installers would replace the custom build
+    updates: info.customBuild
+      ? undefined
+      : {
+          check: () => invoke('update_check'),
+          install: async () => {
+            const downloaded = await invoke<{ ok: true } | { ok: false; error: string }>('update_download');
+            if (!downloaded.ok) return downloaded;
+            // the new version ends this one at once, so what was written meanwhile is saved the way it is on closing
+            await run('app.prepareToClose');
+            return invoke('update_install');
+          },
+          onProgress: (listener) => subscribe<number>('update:progress', listener),
+        },
     assistant: {
       settings: () => invoke('ai_settings'),
       configure: (patch) => invoke('ai_configure', { patch }),

@@ -163,6 +163,12 @@ describe('installing an update', () => {
     return { result: await bridge.updates!.install(), steps };
   };
 
+  it('keeps the upstream installer out of personal builds', () => {
+    bridgeOn('darwin');
+    window.__MORROW_INFO__!.customBuild = true;
+    expect(tauriBridge()!.updates).toBeUndefined();
+  });
+
   it('saves what was written before the new version ends this one', async () => {
     const { result, steps } = await install({ ok: true });
     expect(result).toEqual({ ok: true });

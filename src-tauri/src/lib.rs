@@ -2259,6 +2259,7 @@ fn serve_file(request: &tauri::http::Request<Vec<u8>>) -> tauri::http::Response<
 fn info_script() -> String {
     let info = json!({
         "version": env!("CARGO_PKG_VERSION"),
+        "customBuild": true,
         "dataPath": paths::data_dir().to_string_lossy(),
         "platform": platform(),
         "capturesWindow": native::CAPTURES,
