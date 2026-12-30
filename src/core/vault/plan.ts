@@ -79,7 +79,7 @@ export function planMoves(previous: Layout, next: Layout): VaultOp[] {
     const placement = current.get(other)!;
     const temp = joinPath(dirname(placement.folder), `.morrow-move-${other}-${basename(placement.folder)}`);
     if (isWhole(placement)) return moveFile(other, placement, temp, temp);
-    const ext = placement.file ? placement.file.slice(placement.folder.length) : '';
+    const ext = placement.file ? placement.file.slice(placement.file.lastIndexOf('.')) : '';
     moveFolder(other, placement, temp);
     if (placement.file) moveFile(other, placement, `${temp}${ext}`);
   };
@@ -140,7 +140,10 @@ export function movedPath(moves: FolderMoves, path: string): string {
     let best: readonly [string, string] | null = null;
     for (const move of moves) {
       const from = pathKey(move[0]);
-      if ((lower === from || lower.startsWith(`${from}/`)) && (!best || move[0].length > best[0].length))
+      if (
+        (lower === from || lower.startsWith(`${from}/`)) &&
+        (!best || from.length > pathKey(best[0]).length)
+      )
         best = move;
     }
     if (!best) break;

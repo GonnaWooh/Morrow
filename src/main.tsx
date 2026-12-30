@@ -35,6 +35,7 @@ import { openedPage, setSingleFile, takeOpened } from './app/platform/openedFile
 import { routeHash } from './app/router';
 import { desktopVaultBridge } from './app/platform/vault';
 import { resolvedPalette, resolvedTheme, getPreferences, openPreferences } from './app/platform/preferences';
+import { t } from './app/i18n';
 import { toast } from './app/ui';
 import { setSession } from './app/workspace';
 import { startPlugins } from './app/plugins';
@@ -80,6 +81,10 @@ async function openWorkspace(): Promise<BootState> {
   if (!opened.ok) return { kind: 'error', message: opened.error };
   const session = opened.value;
   session.beforeExternal = commitEditors;
+  session.onExternal(({ equivalentPath }) => {
+    if (equivalentPath)
+      toast(t('toasts.equivalentPaths', { path: equivalentPath }), { tone: 'error', durationMs: 12_000 });
+  });
   if (vault.file) {
     await session.markInitialized();
     setSession(session);

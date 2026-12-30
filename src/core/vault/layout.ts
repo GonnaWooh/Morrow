@@ -86,6 +86,7 @@ export function placePages(
     const place = (page: PageMeta, name: string, folder = joinPath(dir, name)) => {
       taken.add(pathKey(name));
       const before = previous.get(page.id);
+      if (before?.folder.normalize() === folder.normalize()) folder = before.folder;
       const same =
         before?.folder === folder &&
         before.file !== null &&
@@ -117,7 +118,7 @@ export function placePages(
       const fits =
         name !== null &&
         before !== undefined &&
-        joinPath(dir, name) === before.folder &&
+        joinPath(dir, name).normalize() === before.folder.normalize() &&
         isNameOf(name, wanted, page);
       if (fits && isFree(name)) place(page, name);
       else later.push(page);
