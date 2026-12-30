@@ -49,6 +49,8 @@ export function Popover({
     place();
     const observer = new ResizeObserver(place);
     observer.observe(element);
+    // narrowing the window can move the trigger without resizing it or its panel
+    observer.observe(document.documentElement);
     // a field that grows as things are picked in its panel, a list of reminders, moves the panel with it
     if (anchor instanceof HTMLElement) observer.observe(anchor);
     return () => observer.disconnect();
