@@ -88,6 +88,38 @@ describe('folders', () => {
     expect(again.getState().pages['work']).toMatchObject({ kind: 'folder', title: 'Job', icon: '💼' });
   });
 
+  it('keeps page identities when a synced parent note disappears and returns between launches', async () => {
+    const vault = new MemoryVault({ 'Plan.md': 'Intro\n', 'Plan/Subject.md': 'Study\n' });
+    const first = await open(vault);
+    const id = idOf(first, 'Plan');
+    await run(first, { type: 'page.setFavorite', id, favorite: true });
+    await first.close();
+    vault.files.delete('Plan.md');
+    const partial = await open(vault);
+    expect(idOf(partial, 'Plan')).toBe(id);
+    await partial.markInitialized();
+    await partial.close();
+    vault.files.set('Plan.md', 'Intro\n');
+    const restored = await open(vault);
+    expect(restored.getState().pages[id]).toMatchObject({ kind: 'page', favorite: true });
+    expect(restored.getState().pages[idOf(restored, 'Subject')]?.parentId).toBe(id);
+  });
+
+  it('uses unclaimed registry IDs for files arriving after a partial scan', async () => {
+    const pages = {
+      Plan: { id: 'p', favorite: true },
+      'Plan/Subject.md': { id: 's', created: 123 },
+    };
+    const vault = new MemoryVault({ '.morrow/workspace.json': JSON.stringify({ version: 1, pages }) });
+    const session = await open(vault);
+    vault.external({ 'Plan/Subject.md': 'Study\n', 'Plan.md': 'Intro\n' });
+    expect(session.getState().pages.p).toMatchObject({ kind: 'page', favorite: true });
+    expect(session.getState().pages.s).toMatchObject({ parentId: 'p', createdAt: 123 });
+    vault.external({ 'Plan/Subject.md': null });
+    vault.external({ 'Plan/Subject.md': 'New note\n' });
+    expect(idOf(session, 'Subject')).not.toBe('s');
+  });
+
   it('become a page once something is written on them, and an empty page a folder', async () => {
     const vault = new MemoryVault({ 'Recipes/Soup.md': 'Hot\n' });
     const session = await open(vault);

@@ -95,6 +95,7 @@ const WIKI_LINK = /(!?)\[\[([^[\]\n]{0,400}?)\]\]/g;
 export class VaultRepository implements WorkspaceRepository {
   private layout = new Map<PageId, Placement>();
   private folderOnly = new Set<PageId>();
+  private unclaimed = new Map<string, RegistryEntry>();
   // the ones among them that are folders and nothing else, rather than a page not written yet
   private folders = new Set<PageId>();
   private sources = new Map<PageId, PageSource>();
@@ -202,6 +203,7 @@ export class VaultRepository implements WorkspaceRepository {
   private adopt(loaded: LoadedVault): void {
     this.layout = loaded.layout;
     this.folderOnly = loaded.folderOnly;
+    this.unclaimed = loaded.unclaimed;
     this.folders = new Set(loaded.pages.filter((page) => page.kind === 'folder').map((page) => page.id));
     this.sources = loaded.sources;
     this.texts = loaded.texts;
@@ -1059,25 +1061,34 @@ export class VaultRepository implements WorkspaceRepository {
         if (pathKey(placement.folder) === lower && !removed.has(id)) return id;
       return null;
     };
+    // A cloud file may have an index entry long before the watcher sees its contents.
+    const claims = new Map<PageId, string>();
+    const arrivingPage = (folder: string, parentId: PageId | null, file?: VaultChange) => {
+      const key = file?.path ?? folder;
+      const alternate = file ? folder : key + '.md';
+      const path = this.unclaimed.has(key) ? key : alternate;
+      const found = this.unclaimed.get(path);
+      const entry = found && !pageOf(found.id) && !claims.has(found.id) ? found : undefined;
+      if (entry) claims.set(entry.id, path);
+      return newPageMeta({
+        id: entry?.id ?? this.newId(),
+        parentId,
+        title: basename(folder),
+        createdAt: entry?.created ?? (file?.birthtime || Date.now()),
+        order: entry?.order ?? Number.MAX_SAFE_INTEGER,
+        favorite: entry?.favorite === true,
+        archivedAt: entry?.archived ?? null,
+        hideTasks: entry?.hideTasks === true,
+        icon: entry?.icon ?? null,
+      });
+    };
     const ensureFolder = (folder: string): PageId | null => {
       if (!folder || folder === TRASH_DIR) return null;
       const known = ownerOf(folder);
       if (known) return known;
-      const parentId = ensureFolder(dirname(folder));
-      const id = this.newId();
-      const now = Date.now();
-      pages.set(
-        id,
-        asFolder(
-          newPageMeta({
-            id,
-            parentId,
-            title: basename(folder),
-            createdAt: now,
-            order: Number.MAX_SAFE_INTEGER,
-          }),
-        ),
-      );
+      const page = arrivingPage(folder, ensureFolder(dirname(folder)));
+      const id = page.id;
+      pages.set(id, asFolder(page));
       docs[id] = emptyDoc();
       layout.set(id, { file: null, folder });
       becameFolders.add(id);
@@ -1094,22 +1105,11 @@ export class VaultRepository implements WorkspaceRepository {
         continue;
       const folder = pageFolder(change.path);
       const parentFolder = dirname(folder);
-      let id = known;
-      if (id === undefined) {
-        // a note appearing next to a folder page becomes that folder's note
-        const folderPage = ownerOf(folder);
-        id = folderPage && layout.get(folderPage)?.file === null ? folderPage : this.newId();
-      }
-      const current = pageOf(id);
+      const owner = known ?? ownerOf(folder);
+      const current = owner && (known || layout.get(owner)?.file === null) ? pageOf(owner) : undefined;
       const parentId = parentFolder === TRASH_DIR ? (current?.parentId ?? null) : ensureFolder(parentFolder);
-      const base =
-        current ??
-        newPageMeta({
-          id,
-          parentId,
-          createdAt: change.birthtime || Date.now(),
-          order: Number.MAX_SAFE_INTEGER,
-        });
+      const base = current ?? arrivingPage(folder, parentId, change);
+      const id = base.id;
       // a note read again is unchanged, so it keeps the time it was last changed
       const updatedAt = reread ? base.updatedAt : change.mtime || Date.now();
       const page: PageMeta = { ...base, parentId, updatedAt };
@@ -1142,6 +1142,8 @@ export class VaultRepository implements WorkspaceRepository {
       patch,
       commit: (accepted) => {
         for (const id of accepted) {
+          const claim = claims.get(id);
+          if (claim) this.unclaimed.delete(claim);
           if (removed.has(id)) {
             this.layout.delete(id);
             this.texts.delete(id);

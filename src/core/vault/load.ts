@@ -84,6 +84,7 @@ export interface LoadedVault {
   reserved: Set<string>;
   // true when pages were given new ids that the registry should remember
   registryChanged: boolean;
+  unclaimed: Map<string, RegistryEntry>;
 }
 
 // files this large are opened read only rather than risk cutting them short
@@ -173,6 +174,7 @@ export function loadVault(scan: VaultScan, newId: () => string, now = Date.now()
   }
   candidates.sort((a, b) => a.key.localeCompare(b.key));
 
+  const fileFolders = new Set(scan.folders.map((item) => item.path));
   const usedIds = new Set<PageId>();
   const idOf = new Map<string, PageId>();
   for (const candidate of candidates) {
@@ -184,6 +186,23 @@ export function loadVault(scan: VaultScan, newId: () => string, now = Date.now()
   }
   for (const candidate of candidates) {
     if (idOf.has(candidate.key)) continue;
+    // A folder and its sibling note can reach the disk on different launches.
+    const key = candidate.key;
+    const folder = candidate.folder;
+    const alternate = candidate.file ? folder : folder + '.md';
+    const entry = registry.get(alternate);
+    if (
+      entry &&
+      !usedIds.has(entry.id) &&
+      (!candidate.file || (extension(key) === 'md' && fileFolders.has(folder)))
+    ) {
+      registry.delete(alternate);
+      registry.set(key, entry);
+      usedIds.add(entry.id);
+      idOf.set(candidate.key, entry.id);
+      registryChanged = true;
+      continue;
+    }
     let id = newId();
     while (usedIds.has(id)) id = newId();
     usedIds.add(id);
@@ -380,6 +399,7 @@ export function loadVault(scan: VaultScan, newId: () => string, now = Date.now()
     texts,
     reserved,
     registryChanged,
+    unclaimed: new Map([...registry].filter(([, entry]) => !usedIds.has(entry.id))),
   };
 }
 
