@@ -600,9 +600,37 @@ fn random_hex(len: usize) -> String {
         .collect()
 }
 
+// A partial cloud folder can look like a much smaller vault. Keep the previous index off the sync path.
+fn backup_shrinking_registry(file: &Path, next: &[u8], dir: &Path) -> Result<()> {
+    if file.is_symlink() {
+        return Err("Cannot back up a linked workspace index.".into());
+    }
+    let previous = match fs::read(file) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(err(e)),
+    };
+    let count = |bytes: &[u8]| {
+        serde_json::from_slice::<Value>(bytes)
+            .ok()
+            .and_then(|v| v.get("pages")?.as_object().map(|pages| pages.len()))
+            .unwrap_or(0)
+    };
+    let old = count(&previous);
+    if old > 0 && count(next) <= old / 2 {
+        let key = hex(&Sha256::digest(file.to_string_lossy().as_bytes()));
+        let backup = dir.join(format!("workspace-{}.json", &key[..16]));
+        paths::write_atomic_plain(&backup, &previous).map_err(err)?;
+    }
+    Ok(())
+}
+
 // writes beside the target first, so a crash never leaves half a file
 fn write_atomic(absolute: &Path, data: &[u8]) -> Result<()> {
     fill_atomic(absolute, |file| {
+        if absolute.ends_with(".morrow/workspace.json") {
+            backup_shrinking_registry(absolute, data, &crate::backups_dir())?;
+        }
         file.write_all(data).map_err(err)?;
         Ok(true)
     })
@@ -1607,6 +1635,31 @@ fn describe(root: &Path, absolute: &Path, relative: &str, changes: &mut Vec<Valu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preserves_registry_before_a_large_drop_in_pages() {
+        let dir = std::env::temp_dir().join(format!("morrow-registry-{}", uuid::Uuid::new_v4()));
+        let file = dir.join("workspace.json");
+        let backups = dir.join("Backups");
+        let original = br#"{"pages":{"a":{},"b":{},"c":{},"d":{}}}"#;
+        let half = br#"{"pages":{"a":{},"b":{}}}"#;
+        fs::create_dir(&dir).unwrap();
+        backup_shrinking_registry(&file, half, &backups).unwrap();
+        fs::write(&file, original).unwrap();
+        backup_shrinking_registry(&file, br#"{"pages":{"a":{},"b":{},"c":{}}}"#, &backups).unwrap();
+        assert!(!backups.exists());
+        backup_shrinking_registry(&file, half, &backups).unwrap();
+        let saved = fs::read_dir(&backups)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        assert_eq!(fs::read(saved).unwrap(), original);
+        assert!(backup_shrinking_registry(&file, half, &file).is_err());
+        assert_eq!(fs::read(&file).unwrap(), original);
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn coalesces_folder_noise_but_keeps_moves_and_folder_only_events() {
