@@ -6,6 +6,7 @@ import type { DocNode } from '../../core/model';
 import { selectBlocks } from './BlockSelect';
 import { changeCase, setBlockBackground, setHeading, turnInto } from './EditorMenus';
 import { createExtensions } from './extensions';
+import { forgetSpelling, wordsIn } from './Spelling';
 import { tagDecorations } from './Extras';
 import type { DecorationSet } from '@tiptap/pm/view';
 import type { SlashOptions } from './SlashCommand';
@@ -1229,6 +1230,49 @@ describe('a repeating task ticked in the page', () => {
   });
 });
 
+it('skips hangul and jamo without losing offsets in mixed text', () => {
+  const target = make({ type: 'doc', content: [p('한글 한 hello'), p('hello')] });
+  const doc = target.state.doc;
+  const found = wordsIn(doc);
+  expect(found.map(({ word }) => word)).toEqual(['hello', 'hello']);
+  for (const { from, to } of found) expect(doc.textBetween(from, to)).toBe('hello');
+});
+
+it('coalesces spelling replies during IME composition', async () => {
+  const target = make({ type: 'doc', content: [p('text')] });
+  const view = target.view;
+  const composing = vi.spyOn(view, 'composing', 'get').mockReturnValue(true);
+  const dispatch = vi.spyOn(view, 'dispatch');
+  forgetSpelling();
+  forgetSpelling();
+  expect(dispatch).not.toHaveBeenCalled();
+  composing.mockReturnValue(false);
+  view.dom.dispatchEvent(new Event('compositionend'));
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  expect(dispatch).toHaveBeenCalledTimes(1);
+});
+
+it('redraws once when a spelling update arrives just after compositionend', async () => {
+  vi.useFakeTimers();
+  try {
+    const target = make({ type: 'doc', content: [p('text')] });
+    const view = target.view;
+    const composing = vi.spyOn(view, 'composing', 'get').mockReturnValue(true);
+    const dispatch = vi.spyOn(view, 'dispatch');
+    forgetSpelling();
+    expect(dispatch).not.toHaveBeenCalled();
+
+    composing.mockReturnValue(false);
+    view.dom.dispatchEvent(new Event('compositionend'));
+    // A second update arrives before the deferred redraw runs.
+    await Promise.resolve();
+    forgetSpelling();
+    vi.advanceTimersByTime(15);
+    expect(dispatch).toHaveBeenCalledTimes(1);
+  } finally {
+    vi.useRealTimers();
+  }
+});
 describe('a plugin item picked in the / menu', () => {
   it('puts its markdown where the slash was typed, or calls its run', async () => {
     const { slashBlock } = await import('../plugins/index');
