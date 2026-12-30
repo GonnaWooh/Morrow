@@ -11,6 +11,8 @@ import type { Result } from '../core/result';
 import type { VaultFileInfo } from './vaultBridge';
 
 export interface WriteBatch {
+  // an autosave can leave activity counts for the next quiet write
+  deferActivity?: () => void;
   pages: PageMeta[];
   docs: Array<{ id: PageId; doc: DocNode }>;
   removed: PageId[];

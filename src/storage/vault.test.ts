@@ -351,6 +351,60 @@ describe('opening a folder of markdown files', () => {
   });
 });
 
+it('writes edits immediately but flushes activity together, including on close', async () => {
+  vi.useFakeTimers();
+  try {
+    const vault = new MemoryVault({ 'Note.md': 'before' });
+    const session = await open(vault);
+    await session.markInitialized();
+    const id = idOf(session, 'Note');
+    const recent = () => vault.text('.morrow/recent.json');
+    const initial = recent();
+    for (const text of ['one', 'two']) {
+      session.execute({ type: 'page.setDoc', id, doc: doc(text), now: Date.now() });
+      await vi.advanceTimersByTimeAsync(10);
+      expect(vault.text('Note.md')).toContain(text);
+      expect(recent()).toBe(initial);
+    }
+    expect(await session.flush()).toBe(true);
+    expect(Object.values(JSON.parse(recent()!).activity)).toEqual([2]);
+    session.execute({ type: 'page.setDoc', id, doc: doc('third'), now: Date.now() });
+    await vi.advanceTimersByTimeAsync(21_000);
+    expect(Object.values(JSON.parse(recent()!).activity)).toEqual([3]);
+    session.execute({ type: 'page.setDoc', id, doc: doc('last'), now: Date.now() });
+    await vi.advanceTimersByTimeAsync(10);
+    expect(session.queue.hasPending()).toBe(true);
+    await session.close();
+    expect(Object.values(JSON.parse(recent()!).activity)).toEqual([4]);
+    expect(session.queue.hasPending()).toBe(false);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it('counts only successful autosaves when deferred activity is retried', async () => {
+  vi.useFakeTimers();
+  try {
+    const vault = new MemoryVault({ 'Note.md': 'before' });
+    const session = await open(vault);
+    await session.markInitialized();
+    const id = idOf(session, 'Note');
+    session.execute({ type: 'page.setDoc', id, doc: doc('one'), now: Date.now() });
+    await vi.advanceTimersByTimeAsync(10);
+    vi.spyOn(vault, 'apply').mockRejectedValueOnce(new Error('disk unavailable'));
+    session.execute({ type: 'page.setDoc', id, doc: doc('two'), now: Date.now() });
+    await vi.advanceTimersByTimeAsync(10);
+    expect(session.saveStatus.state).toBe('error');
+    await vi.advanceTimersByTimeAsync(1100);
+    expect(session.saveStatus.state).toBe('saved');
+    await session.close();
+    expect(vault.text('Note.md')).toBe('two\n');
+    expect(Object.values(JSON.parse(vault.text('.morrow/recent.json')!).activity)).toEqual([2]);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
 describe('edits made outside morrow', () => {
   it('does not read its own first save back in as new pages', async () => {
     const vault = new MemoryVault();
@@ -461,6 +515,60 @@ describe('edits made outside morrow', () => {
     const welcome = idOf(session, 'Welcome');
     vault.external({ 'Welcome.md': null, 'Projects/Welcome.md': OBSIDIAN['Welcome.md'] });
     expect(session.getState().pages[welcome]!.parentId).toBe(idOf(session, 'Projects'));
+    await session.close();
+  });
+
+  it('keeps the page ID after an external rename, an unrelated edit and reopening', async () => {
+    const vault = new MemoryVault({ 'A.md': 'Alpha\n', 'B.md': 'Beta\n' });
+    const session = await open(vault);
+    await session.markInitialized();
+    const a = idOf(session, 'A');
+    vault.external({ 'A.md': null, 'C.md': 'Alpha\n' });
+    expect(session.pathOf(a)).toBe('C.md');
+    await run(session, { type: 'page.setDoc', id: idOf(session, 'B'), doc: doc('Edited'), now: 5 });
+    await session.close();
+    expect(vault.text('B.md')).toBe('Edited\n');
+
+    const reopened = await open(vault);
+    const c = idOf(reopened, 'C');
+    await reopened.close();
+    expect(c).toBe(a);
+  });
+
+  it('keeps a rename reported during a save when the next edit is content only', async () => {
+    const vault = new MemoryVault({ 'A.md': 'Alpha\n', 'B.md': 'Beta\n' });
+    const session = await open(vault);
+    await session.markInitialized();
+    const a = idOf(session, 'A');
+    const b = idOf(session, 'B');
+    vault.midway = () => {
+      vault.midway = null;
+      vault.external({ 'A.md': null, 'C.md': 'Alpha\n' });
+    };
+    await run(session, { type: 'page.setDoc', id: b, doc: doc('First'), now: 5 });
+    expect(session.pathOf(a)).toBe('C.md');
+    await run(session, { type: 'page.setDoc', id: b, doc: doc('Second'), now: 6 });
+    await session.close();
+    const reopened = await open(vault);
+    expect(idOf(reopened, 'C')).toBe(a);
+    await reopened.close();
+  });
+
+  it('updates registry keys for deleted pages and folder pages on the next edit', async () => {
+    const vault = new MemoryVault({ 'A.md': 'Alpha\n', 'A/B.md': 'Beta\n', 'C.md': 'Gamma\n' });
+    const session = await open(vault);
+    await session.markInitialized();
+    const a = idOf(session, 'A');
+    const b = idOf(session, 'B');
+    vault.external({ 'A.md': null, 'C.md': null });
+    await run(session, { type: 'page.setDoc', id: b, doc: doc('Edited'), now: 5 });
+    const registry = () => JSON.parse(vault.text('.morrow/workspace.json')!).pages;
+    expect(Object.keys(registry()).sort()).toEqual(['A', 'A/B.md']);
+    expect(registry().A.id).toBe(a);
+    vault.external({ 'A.md': 'Restored\n' });
+    await run(session, { type: 'page.setDoc', id: b, doc: doc('Again'), now: 6 });
+    expect(Object.keys(registry()).sort()).toEqual(['A.md', 'A/B.md']);
+    expect(registry()['A.md'].id).toBe(a);
     await session.close();
   });
 
